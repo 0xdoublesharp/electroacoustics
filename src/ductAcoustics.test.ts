@@ -165,6 +165,19 @@ it.each(['conical', 'exponential'] as const)('encloses the first physical tuning
 })
 
 describe('internal duct velocity maxima', () => {
+  it('retains a tapered peak after a large finite pressure and flow rescaling', () => {
+    // Each pair of quarter waves has a diagonal transfer matrix. A pressure
+    // release remains a pressure release, with flow multiplied by -10^5.
+    const quarter = (area: number) => ({ profile: 'straight' as const, lengthMeters: 2.5e-7,
+      inletAreaSquareMeters: area, outletAreaSquareMeters: area })
+    const taper = { ...quarter(0.005), profile: 'conical' as const,
+      lengthMeters: 3.25e-7, outletAreaSquareMeters: 0.01 }
+    const pairs = Array.from({ length: 60 }, () => [quarter(1), quarter(1e-5)]).flat()
+    const reference = ductPathPeakVelocityRatio({ ...path(), sections: [taper] }, 1e6, 1, 1.2)
+    const peak = ductPathPeakVelocityRatio({ ...path(), sections: [taper, ...pairs] }, 1e6, 1, 1.2)
+    expect(peak / reference).toBeCloseTo(1, 9)
+  })
+
   it('finds a straight-pipe antinode just inside the throat with outlet inertance', () => {
     const p = { ...path(), outletCorrectionMeters: 0.04 }
     const frequency = 398

@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest'
 import { div, reciprocal, type Complex } from './complex.js'
 import { pressureSplDb } from './pressure.js'
+import { binary64Intervals } from './interval.js'
 import { createCircuit, type CircuitInput } from './circuit.js'
 import { sealedAlignment } from './alignment.js'
 import {
@@ -154,6 +155,19 @@ function sinCos(angle: bigint): readonly [bigint, bigint] {
   }
   return [sine, cosine]
 }
+it('keeps binary64 sine bounds tight at small filter angles and encloses the reference', () => {
+  for (const angle of [0, 1e-12, Math.PI * 20 / 192000, 0.5, 1, Math.PI / 2]) {
+    const intervals = binary64Intervals.firstQuadrant(binary64Intervals.exact(angle))
+    const reference = sinCos(fixed(angle))
+    for (const [i, interval] of intervals.entries()) {
+      expect(fixed(interval.lo)).toBeLessThanOrEqual(reference[i]!)
+      expect(fixed(interval.hi)).toBeGreaterThanOrEqual(reference[i]!)
+    }
+    const sine = intervals[0]
+    expect(sine.hi - sine.lo).toBeLessThanOrEqual(16 * Number.EPSILON * angle + 4 * Number.MIN_VALUE)
+  }
+})
+
 function logMantissa(x: bigint): bigint {
   const z = quotient(x - unit, x + unit)
   const zSquared = square(z)

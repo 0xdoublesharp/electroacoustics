@@ -103,8 +103,9 @@ export function exp(a: Interval): Interval {
 /** Enclose sin and cos on angles known to lie in [0, π/2]. */
 export function firstQuadrant(angle: Interval): [Interval, Interval] {
   function at(x: number, degree: 0 | 1) {
-    // The argument is at most 2. The first omitted term is at most
-    // 2^24/24! for cosine and 2^25/25! for sine, both below 3e-17.
+    // For 0 ≤ x ≤ 2 the omitted terms x^24/24! and x^25/25! are
+    // bounded by x·2^-55. Round the scaled error outwards, even at underflow.
+    const error = up(x * 2 ** -55)
     const negativeSquare = minus(zero, square(exact(x)))
     let polynomial = one
     for (let n = 11; n > 0; n -= 1) {
@@ -112,7 +113,7 @@ export function firstQuadrant(angle: Interval): [Interval, Interval] {
       polynomial = plus(one, quotient(times(negativeSquare, polynomial),
         exact(exponent * (exponent - 1))))
     }
-    return plus(times(polynomial, exact(degree === 0 ? 1 : x)), { lo: -3e-17, hi: 3e-17 })
+    return plus(times(polynomial, exact(degree === 0 ? 1 : x)), { lo: -error, hi: error })
   }
   const left = Math.max(0, angle.lo)
   const right = Math.min(pi.hi / 2, angle.hi)

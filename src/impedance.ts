@@ -376,7 +376,15 @@ function verifyFit(model: FitModel, certificate: Readonly<ImpedanceFitCertificat
     // must match an actual search trajectory and its recorded stop reason.
     const changed = model.bounds.some(({ min, max }) => min > max - min)
     for (const delta of changed ? [undefined, 1e-5, probeStep] : [undefined, 1e-5]) {
-      const search = searchFit(model, delta)
+      let search
+      try {
+        search = searchFit(model, delta)
+      } catch (error) {
+        // A probe can leave the numeric domain on one trajectory only.
+        // Input and endpoint validation above still apply to every attempt.
+        if (error instanceof RangeError) continue
+        throw error
+      }
       if (search.stoppedEarly === (certificate.status === 'stalled') &&
           search.values.every((value, i) => value === certificate.values[i]))
         return search.stoppedEarly

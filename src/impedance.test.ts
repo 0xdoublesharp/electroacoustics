@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import { dyadicIntervals } from './dyadicInterval.js'
+import * as motor from './driverMotor.js'
 import * as exactFit from './impedanceCert.js'
 import * as api from './index.js'
 import { IntervalRangeError } from './interval.js'
@@ -215,6 +216,46 @@ it('probes tight physical bounds in both directions without misreporting sensiti
     expect(fit.rmsRelativeError).toBeLessThan(1e-13)
     expect(fit.status).toBe('poorly-identified')
     expect(api.verifyEnclosureImpedanceFitCertificate(initial, samples, bounds, jsonCertificate(fit.certificate), options)).toBe(true)
+  }
+})
+
+it('replays a stopped v1 driver fit even when a newer trial exceeds numerical support', () => {
+  const { medium } = circuitFixture
+  const driver = { ...circuitFixture.driver, leHenries: 0.0005 }
+  const samples = (at: (hz: number) => api.Complex) =>
+    [15, 25, 45, 100].map(frequency => ({ frequency, impedanceOhms: at(frequency) }))
+  const initial = { ...driver, fsHz: 26, vasM3: 0.085 }
+  const freeAir = samples(api.createDriverImpedance(driver, medium))
+  const loaded = samples(api.createDriverImpedance(driver, medium, condition))
+  const request = { initial, medium, freeAir, perturbed: { condition, samples: loaded }, maxIterations: 1 }
+  const bounds = [initial.fsHz, initial.vasM3, initial.qes, initial.qms, initial.reOhms]
+    .map(x => ({ min: x / 4, max: x * 4 }))
+  bounds.push({ min: 0, max: 0.002 })
+  // v0.2.0, after one iteration using the fixed 1e-5 probe.
+  const values = [24.986299138320252, 0.08032730893794301, 0.4342118124294617,
+    5.339967233716475, 5.834773941269254, 0.0005181033243819912]
+  const sweeps = exactFit.driverFitSweeps(initial, medium, freeAir, condition, loaded, bounds, values)
+  const diagnostics = exactFit.evaluateImpedanceFit(sweeps, bounds, values)
+  const { certificate } = exactFit.certifyImpedanceFit(diagnostics, 'driver',
+    exactFit.impedanceFitRequest(request), values, 1e-9, false, 1)
+  expect(certificate.status).toBe('iteration-limit')
+  expect(api.verifyDriverImpedanceFitCertificate(request, certificate)).toBe(true)
+
+  // Simulate a numerical limit at the new forward probe only. The initial
+  // point, legacy steps, and certified endpoint are all still evaluable.
+  const original = motor.driverMotor
+  let failure: Error = new RangeError('Unsupported trial')
+  const spy = vi.spyOn(motor, 'driverMotor').mockImplementation((d, m) => {
+    if (d.fsHz > 26 && d.fsHz < 26.00001) throw failure
+    return original(d, m)
+  })
+  try {
+    expect(api.verifyDriverImpedanceFitCertificate(request, certificate)).toBe(true)
+    expect(api.verifyDriverImpedanceFitCertificate(request, { ...certificate, status: 'stalled' })).toBe(false)
+    failure = new TypeError('Unexpected model error')
+    expect(api.verifyDriverImpedanceFitCertificate(request, certificate)).toBe(false)
+  } finally {
+    spy.mockRestore()
   }
 })
 

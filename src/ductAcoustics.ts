@@ -303,11 +303,16 @@ export function peakVelocityForTransfer(
       const logRatio = Math.log(outlet / inlet)
       const start = Math.sqrt(inlet)
       const change = Math.sqrt(outlet) - start
+      const pressureFactor = k * k / (omega * sectionDensity)
       const slope = (area: number, p: number, uFlow: number) => {
         const velocity = uFlow / area
         const logSlope = section.profile === 'exponential'
           ? logRatio / length : (2 * change) / (length * Math.sqrt(area))
-        return velocity * ((k * k / (omega * sectionDensity)) * p - logSlope * velocity)
+        // Only the sign of u·u' matters. A common positive scale keeps both
+        // derivative terms finite even after large transfer-matrix gains.
+        const scale = Math.max(Math.abs(p), Math.abs(velocity), Number.MIN_VALUE)
+        finiteResult(scale)
+        return Math.sign(velocity) * (pressureFactor * (p / scale) - logSlope * (velocity / scale))
       }
       const probe = (fraction: number) => {
         const area = section.profile === 'exponential'

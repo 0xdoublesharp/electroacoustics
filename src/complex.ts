@@ -24,7 +24,7 @@ export function div(a: Complex, b: Complex): Complex {
     if (significand !== 0n) base = Math.min(base, exponent)
   const integer = (index: number) => {
     const { significand, exponent } = parts[index]!
-    return significand << BigInt(exponent - base)
+    return significand === 0n ? 0n : significand << BigInt(exponent - base)
   }
   const ar = integer(0), ai = integer(1), br = integer(2), bi = integer(3)
   const denominator = br * br + bi * bi
