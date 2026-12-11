@@ -90,7 +90,7 @@ const statuses = {
 const parameterCount = driver ? driverKeys.length : parameters.length
 let leanRequest
 if (driver) {
-  const { initial, bounds, freeAir, perturbed, tolerance = 1e-9 } = input
+  const { initial, bounds, freeAir, perturbed } = input
   const ranges = driverKeys.map((key) => bounds?.[key] ?? (key === 'leHenries'
     ? { min: 0, max: Math.max(initial.leHenries * 4, 0.002) }
     : { min: initial[key] / 4, max: initial[key] * 4 }))
@@ -98,7 +98,7 @@ if (driver) {
     ${condition(perturbed.condition)}
     ${sweep(freeAir)}
     ${sweep(perturbed.samples)}
-    (fun i => (${list(ranges, range)} : List Range).getD i ⟨0, 0⟩) ${rat(tolerance)}`
+    (fun i => (${list(ranges, range)} : List Range).getD i ⟨0, 0⟩) ${rat(input.tolerance ?? 1e-9)}`
 } else {
   const d = input.driver
   const leanInput = `⟨${tuple(...driverKeys.map((key) => d[key]), d.sdM2)}, ${medium(input.medium)},

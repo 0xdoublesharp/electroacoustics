@@ -9,8 +9,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - Narrow bass EQ can now be evaluated at its center at high sample rates. Stable, exactly flat biquads cancel before band subdivision and certificate replay.
 - Duct speed and Mach calculations account for standing-wave peaks near section ends.
-- Adaptive sampling keeps exact reserved frequencies and skips intervals with no representable midpoint. Sensitivity rejects collapsed frequency grids.
-- Impedance fitting uses a smaller normalized probe step for noisy data and rejects malformed measurements and invalid perturbations. Verification also supports the original search step for version 1 certificates.
+- Adaptive sampling keeps exact reserved frequencies and skips intervals with no representable midpoint. Nearby resonance or grid samples no longer distort group delay at a reserved frequency. Sensitivity rejects collapsed frequency grids.
+- Impedance fitting scales trial steps for narrow bounds and rejects malformed measurements and invalid perturbations. Omit optional fit settings to request defaults. New fits reject explicit `null` settings, and version 1 certificates retain their original defaults and search steps during replay.
 - Response summaries reject unknown references. Group delay, ripple, and operating ratios report numeric range errors for unrepresentable results.
 
 ### Performance

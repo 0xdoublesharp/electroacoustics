@@ -127,8 +127,14 @@ function dampedStep(columns: number[][], residuals: number[], damping: number): 
   return step
 }
 
-function fitSettings(bounds: readonly FitBound[], options: ImpedanceFitOptions) {
-  const { maxIterations = 100, tolerance = 1e-9, normalizedStepTolerance: stepTolerance = tolerance } = options
+function fitSettings(bounds: readonly FitBound[], options: ImpedanceFitOptions, replay: boolean) {
+  // v0.2.0 accepted null option fields as defaults. Keep the original
+  // request intact for certificate binding, but reject null in new fits.
+  if (!replay && [options.maxIterations, options.tolerance, options.normalizedStepTolerance].some(x => x === null))
+    throw new RangeError('Invalid impedance fit budget or tolerance')
+  const maxIterations = options.maxIterations ?? 100
+  const tolerance = options.tolerance ?? 1e-9
+  const stepTolerance = options.normalizedStepTolerance ?? tolerance
   if (!Number.isSafeInteger(maxIterations) || maxIterations < 1 || maxIterations > 500 ||
       !positive(tolerance) || tolerance >= 1 || !positive(stepTolerance) || stepTolerance >= 1)
     throw new RangeError('Invalid impedance fit budget or tolerance')
@@ -153,14 +159,18 @@ type FitModel = {
 const probeStep = Math.sqrt(Number.EPSILON)
 
 /** Bounded, local least-squares search with finite-difference trial steps. */
-function searchFit({ bounds, evaluate, settings }: FitModel, delta = probeStep) {
+function searchFit({ bounds, evaluate, settings }: FitModel, fixedStep?: number) {
   const { maxIterations, tolerance, stepTolerance } = settings
+  // With very tight bounds a normalized increment can disappear during
+  // unpacking. Scale it to at least sqrt(epsilon) of the lower bound.
+  const deltas = bounds.map(({ min, max }) => fixedStep ?? probeStep * Math.max(1, min / (max - min)))
   const unpack = (point: number[]) => point.map((x, i) => {
     const { min, max } = bounds[i]!
     return x === 1 ? max : min + x * (max - min)
   })
   const jacobian = (point: number[], residuals: number[]) => point.map((value, i) => {
-    const step = value + delta <= 1 ? delta : -delta
+    const delta = deltas[i]!
+    const step = delta > 0.5 ? (value <= 0.5 ? 1 - value : -value) : (value + delta <= 1 ? delta : -delta)
     const probe = point.slice()
     probe[i] = value + step
     return evaluate(unpack(probe)).map((r, j) => (r - residuals[j]!) / step)
@@ -257,7 +267,7 @@ export interface DriverImpedanceFit extends ImpedanceFitOptions {
   bounds?: Partial<Record<typeof driverKeys[number], { min: number; max: number }>>
 }
 
-function driverFitModel(options: DriverImpedanceFit) {
+function driverFitModel(options: DriverImpedanceFit, replay = false) {
   const { initial, medium, freeAir, perturbed } = options
   if (perturbed?.condition?.kind !== 'added-mass' && perturbed?.condition?.kind !== 'sealed-box')
     throw new RangeError('The second sweep requires an added-mass or sealed-box condition')
@@ -275,7 +285,7 @@ function driverFitModel(options: DriverImpedanceFit) {
     reOhms: values[4]!, leHenries: values[5]!,
   })
   return {
-    kind: 'driver', request: impedanceFitRequest(options), bounds, settings: fitSettings(bounds, options), withParameters,
+    kind: 'driver', request: impedanceFitRequest(options), bounds, settings: fitSettings(bounds, options, replay), withParameters,
     evaluate(values) {
       const driver = withParameters(values)
       return [...fitVector(freeAir, createDriverImpedance(driver, medium)),
@@ -304,7 +314,7 @@ export type EnclosureFitParameter = 'volumeM3' | 'leakageQuality' | 'absorptionQ
 type EnclosureFitRange = FitRange & { parameter: EnclosureFitParameter }
 
 function enclosureFitModel(initial: CircuitInput, samples: readonly ImpedanceSample[],
-  parameters: readonly EnclosureFitRange[], options: ImpedanceFitOptions) {
+  parameters: readonly EnclosureFitRange[], options: ImpedanceFitOptions, replay = false) {
   if (!Array.isArray(parameters)) throw new RangeError('Supply an array of enclosure fit parameters')
   const keys = Array.from(parameters, (range: EnclosureFitRange) => {
     if (range == null) throw new RangeError('Missing enclosure fit parameter')
@@ -336,7 +346,7 @@ function enclosureFitModel(initial: CircuitInput, samples: readonly ImpedanceSam
   }
   return {
     kind: 'enclosure', request: impedanceFitRequest(initial, samples, parameters, options),
-    bounds, settings: fitSettings(bounds, options), keys, withParameters,
+    bounds, settings: fitSettings(bounds, options, replay), keys, withParameters,
     evaluate(values) {
       return fitVector(samples, createCircuitImpedance(withParameters(values)))
     },
@@ -364,7 +374,8 @@ function verifyFit(model: FitModel, certificate: Readonly<ImpedanceFitCertificat
   return replayImpedanceFit(diagnostics, certificate, model.settings.tolerance, () => {
     // Version 1 certificates predate the smaller probe. A stopped endpoint
     // must match an actual search trajectory and its recorded stop reason.
-    for (const delta of [probeStep, 1e-5]) {
+    const changed = model.bounds.some(({ min, max }) => min > max - min)
+    for (const delta of changed ? [undefined, 1e-5, probeStep] : [undefined, 1e-5]) {
       const search = searchFit(model, delta)
       if (search.stoppedEarly === (certificate.status === 'stalled') &&
           search.values.every((value, i) => value === certificate.values[i]))
@@ -378,7 +389,7 @@ function verifyFit(model: FitModel, certificate: Readonly<ImpedanceFitCertificat
 export function verifyDriverImpedanceFitCertificate(options: DriverImpedanceFit,
   certificate: Readonly<ImpedanceFitCertificate>): boolean {
   try {
-    return verifyFit(driverFitModel(options), certificate)
+    return verifyFit(driverFitModel(options, true), certificate)
   } catch {
     return false
   }
@@ -389,7 +400,7 @@ export function verifyEnclosureImpedanceFitCertificate(initial: CircuitInput, sa
   parameters: readonly EnclosureFitRange[], certificate: Readonly<ImpedanceFitCertificate>,
   options: ImpedanceFitOptions = {}): boolean {
   try {
-    return verifyFit(enclosureFitModel(initial, samples, parameters, options), certificate)
+    return verifyFit(enclosureFitModel(initial, samples, parameters, options, true), certificate)
   } catch {
     return false
   }

@@ -23,6 +23,42 @@ it('summarizes explicit and band-peak references on an irregular grid', () => {
   expect(api.summarizeResponse(points, { reference: { kind: 'explicit', splDb: 100 } }).f3Hz).toBeNull()
 })
 
+it('keeps group delay accurate when a reserved band edge coincides with vent tuning', () => {
+  const box = {
+    ...circuitFixture, driver: { ...circuitFixture.driver, leHenries: 0.0007 },
+    leakageQuality: 15, absorptionQuality: 30,
+    port: { areaM2: 0.012, effectiveLengthM: api.ventLengthForTuning(0.012, 0.07, 27, 343), quality: 7 },
+  }
+  const { points } = api.sweepCircuit(box, { minHz: 12, maxHz: 130, reservedLandmarksHz: [27, 120] })
+  expect(points.filter((p) => Math.abs(p.frequency - 27) < 1e-12).map(p => p.frequency)).toEqual([27])
+  const summary = api.summarizeResponse(points, {
+    band: { minHz: 27, maxHz: 120 }, reference: { kind: 'band-peak' },
+  })
+  // At the band maximum, differentiate phase using the complex pressure
+  // ratio across an independent, symmetric pair of frequency samples.
+  const at = api.createCircuit(box)
+  const h = 0.0001
+  const ratio = api.div(at(27 - h).pressurePa, at(27 + h).pressurePa)
+  const expected = 1000 * Math.atan2(ratio.im, ratio.re) / (4 * Math.PI * h)
+  expect(summary.maxGroupDelayMs).toBeCloseTo(expected, 3)
+})
+
+it('shares resolvable slopes across adjacent boundaries without crossing pressure nulls', () => {
+  const next = 1 + Number.EPSILON
+  const points = [0.5, 1, next, next + Number.EPSILON, 2].map(frequency => ({
+    frequency, pressurePa: api.c(Math.cos(frequency), -Math.sin(frequency)),
+  }))
+  for (const group of [points, points.slice(1), points.slice(0, -1)]) {
+    const delays = api.responseGroupDelayMs(group)
+    expect(delays).toHaveLength(group.length)
+    for (const delay of delays) expect(delay).toBeCloseTo(1000 / (2 * Math.PI), 10)
+  }
+  const isolated = [...points.slice(1, 4), { frequency: 1.5, pressurePa: api.c(0) }, points[4]!]
+  expect(api.responseGroupDelayMs(isolated)).toEqual([null, null, null, null, null])
+  const quarterTurn = [{ frequency: 1, pressurePa: api.c(1) }, { frequency: next, pressurePa: api.c(0, -1) }]
+  expect(api.responseGroupDelayMs(quarterTurn)[0]! * Number.EPSILON).toBeCloseTo(250, 10)
+})
+
 it('scales the mass-controlled reference with wiring, distance and radiation convention', () => {
   const baseline = api.massControlledSplDb(circuitFixture)
   const changed = api.massControlledSplDb({ ...circuitFixture, quantity: 2, seriesDrivers: 2,
@@ -55,6 +91,9 @@ it('weights slopes without overflowing and rejects unrepresentable group delays'
   ]
   // A quarter turn in one Hz gives 250 ms. The far interval has negligible weight.
   expect(api.responseGroupDelayMs(points)[1]).toBeCloseTo(250, 10)
+  const middle = 3 * 2 ** 970
+  const wide = [points[0]!, { ...points[1]!, frequency: middle }, { ...points[2]!, frequency: Number.MAX_VALUE }]
+  expect(api.responseGroupDelayMs(wide)[1]! * middle).toBeCloseTo(250, 10)
   expect(() => api.responseGroupDelayMs(points.map((p, i) => ({
     ...p, frequency: (i + 1) * Number.MIN_VALUE,
   })))).toThrow(/numeric range/)

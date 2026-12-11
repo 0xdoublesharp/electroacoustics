@@ -203,6 +203,21 @@ it('rejects ambiguous loss fits and enforces bounds, geometry, and iteration bud
   expect(() => api.fitDriverImpedance({ ...driverOptions, bounds: { fsHz: { min: 0, max: 35 } } })).toThrow(/positive/)
 })
 
+it('probes tight physical bounds in both directions without misreporting sensitivity', () => {
+  const { volumeM3 } = circuitFixture
+  const bounds = [{ parameter: 'volumeM3' as const, min: volumeM3 * (1 - 1e-9), max: volumeM3 * (1 + 1e-9) }]
+  const options = { tolerance: 1e-14 }
+  for (const sign of [-1, 1]) {
+    const initial = { ...circuitFixture, volumeM3: volumeM3 * (1 - sign * 0.5e-9) }
+    const target = { ...circuitFixture, volumeM3: volumeM3 * (1 + sign * 0.7e-9) }
+    const samples = enclosureSamples(target, [25, 30, 36, 45, 70])
+    const fit = api.fitEnclosureImpedance(initial, samples, bounds, options)
+    expect(fit.rmsRelativeError).toBeLessThan(1e-13)
+    expect(fit.status).toBe('poorly-identified')
+    expect(api.verifyEnclosureImpedanceFitCertificate(initial, samples, bounds, jsonCertificate(fit.certificate), options)).toBe(true)
+  }
+})
+
 it('replays stopped v1 endpoints from the original probe and still checks the search history', () => {
   const initial = { ...circuitFixture, leakageQuality: 7 }
   const samples = [
@@ -214,7 +229,8 @@ it('replays stopped v1 endpoints from the original probe and still checks the se
   const values = [4.654392268409677]
   const sweeps = exactFit.enclosureFitSweeps(initial, samples, ['leakageQuality'], bounds, values)
   const diagnostics = exactFit.evaluateImpedanceFit(sweeps, bounds, values)
-  for (const options of [{ maxIterations: 4 }, { normalizedStepTolerance: 0.01 }]) {
+  for (const options of [{ maxIterations: 4 }, { normalizedStepTolerance: 0.01 },
+    { maxIterations: 4, tolerance: null!, normalizedStepTolerance: null! }]) {
     const request = exactFit.impedanceFitRequest(initial, samples, bounds, options)
     const stopped = options.maxIterations === undefined
     const { certificate } = exactFit.certifyImpedanceFit(diagnostics, 'enclosure', request, values, 1e-9, stopped, 1)
@@ -225,6 +241,33 @@ it('replays stopped v1 endpoints from the original probe and still checks the se
     expect(verify({ ...certificate, status: stopped ? 'iteration-limit' : 'stalled' })).toBe(false)
     expect(verify({ ...certificate, values: [values[0]! + 0.001] })).toBe(false)
   }
+})
+
+it('replays fixed v1 probes for narrow ranges and binds legacy null defaults to the request', () => {
+  const initial = { ...circuitFixture, leakageQuality: 7 }
+  const samples = [
+    { frequency: 25, impedanceOhms: 10 }, { frequency: 40, impedanceOhms: 30 },
+    { frequency: 70, impedanceOhms: 8 },
+  ]
+  const bounds = [{ parameter: 'leakageQuality' as const, min: 4, max: 7 }]
+  const options = { maxIterations: 4, tolerance: null! }
+  // Synthetic v0.2.0 example, with bounds independent of the current certifier.
+  const legacy: api.ImpedanceFitCertificate = {
+    kind: 'enclosure', version: 1, status: 'iteration-limit', values: [4.636335884849649],
+    request: exactFit.impedanceFitRequest(initial, samples, bounds, options),
+    rmsRelativeErrorBound: { lower: 0.3537557787408402, upper: 0.3537557787408475 },
+    projectedGradientBound: { lower: 0.0002659629532133012, upper: 0.0002659629532169542 },
+    sensitivityFloor: 6.237908012449786e-14, sensitivityRank: 1, preconditioner: [1],
+  }
+  expect(api.verifyEnclosureImpedanceFitCertificate(initial, samples, bounds, legacy, options)).toBe(true)
+  const current = { maxIterations: 4 }
+  expect(api.verifyEnclosureImpedanceFitCertificate(initial, samples, bounds, legacy, current)).toBe(false)
+  const values = [4.636339741662548] // Fixed sqrt(epsilon) probe, before scaling to the bounds.
+  const sweeps = exactFit.enclosureFitSweeps(initial, samples, ['leakageQuality'], bounds, values)
+  const diagnostics = exactFit.evaluateImpedanceFit(sweeps, bounds, values)
+  const request = exactFit.impedanceFitRequest(initial, samples, bounds, current)
+  const { certificate } = exactFit.certifyImpedanceFit(diagnostics, 'enclosure', request, values, 1e-9, false, 1)
+  expect(api.verifyEnclosureImpedanceFitCertificate(initial, samples, bounds, certificate, current)).toBe(true)
 })
 
 it('distinguishes a noisy local fit from a stopped step with a nonzero gradient', () => {

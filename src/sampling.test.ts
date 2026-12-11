@@ -306,15 +306,25 @@ describe('adaptive frequency sampling', () => {
     ).toEqual(baseline)
   })
 
-  it('keeps exact reserved boundaries beside existing points and thins only regular seeds', () => {
-    const boundaries = [1 + Number.EPSILON, 7 + 2 * Number.EPSILON * 7, 12, 15]
+  it('replaces nearby ordinary landmarks while keeping all exact boundaries', () => {
+    const boundaries = [1 + Number.EPSILON, 7 + 2 * Number.EPSILON * 7, 7 + 3 * Number.EPSILON * 7, 12, 15]
     const result = sampleAdaptive(Math.log, (value) => [value], {
       minHz: 1, maxHz: 100, initialPoints: 8, maxPoints: 9,
       landmarksHz: [7], reservedLandmarksHz: boundaries,
     })
     const frequencies = result.samples.map(({ frequency }) => frequency)
     expect(frequencies).toHaveLength(9)
-    expect(frequencies).toEqual(expect.arrayContaining([1, 7, 100, ...boundaries]))
+    expect(frequencies).toEqual(expect.arrayContaining([1, 100, ...boundaries]))
+    expect(frequencies).not.toContain(7)
+  })
+
+  it('uses a reserved value in place of a nearby log seed without spending a second slot', () => {
+    const result = sampleAdaptive(Math.log, (value) => [value], {
+      minHz: 10, maxHz: 1000, initialPoints: 49, maxPoints: 49, reservedLandmarksHz: [100],
+    })
+    const frequencies = result.samples.map(({ frequency }) => frequency)
+    expect(frequencies).toHaveLength(49)
+    expect(frequencies.filter((hz) => Math.abs(hz - 100) < 1e-10)).toEqual([100])
   })
 
   it('rejects collapsed regular seeds even if landmarks restore the total count', () => {

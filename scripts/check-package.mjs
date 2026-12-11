@@ -236,7 +236,14 @@ try {
   const readme = readFileSync(join(consumer, 'node_modules', pack.name, 'README.md'), 'utf8')
   const examples = Array.from(readme.matchAll(/^```ts\r?\n([\s\S]*?)^```/gm), (match) => match[1])
   assert.ok(examples.length > 0, 'Expected TypeScript examples in the installed README')
-  writeFileSync(join(consumer, 'examples.mts'), examples.join('\n'))
+  writeFileSync(join(consumer, 'examples.mts'), examples.join('\n') + `
+    if (!sweep.sampling.converged || !grid.reservedLandmarksHz.every(hz => sweep.points.some(p => p.frequency === hz)))
+      throw new Error('README sweep missed a band edge or failed to converge')
+    if (summary.maxGroupDelayMs === null || Math.abs(summary.maxGroupDelayMs - 17.29) > 0.05)
+      throw new Error('Unexpected peak group delay in the README enclosure')
+    if (band.status !== 'resolved' || !fit.converged || Math.abs(result.referenceResonanceHz - 30) > 1e-6)
+      throw new Error('Unexpected README headroom, driver fit, or passive tuning result')
+  `)
   execFileSync(process.execPath, [
     tsc, '--strict', '--module', 'NodeNext', '--target', 'ES2022', '--ignoreConfig', 'consumer.mts', 'examples.mts',
   ], { cwd: consumer, stdio: 'inherit' })

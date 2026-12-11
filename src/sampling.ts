@@ -65,12 +65,24 @@ export function sampleAdaptive<T>(
     throw new RangeError('Initial grid and landmarks exceed maxPoints')
 
   if (reservedLandmarks.length > 0) {
-    // Required boundaries are exact, even beside a nearby seed. Make room
-    // by thinning only regular interior points, without rebuilding the grid.
-    const required = new Set([options.minHz, options.maxHz, ...landmarks])
-    const removable = [...frequencies].filter((hz) => !required.has(hz))
+    const required = new Set([options.minHz, options.maxHz])
     for (const hz of reservedLandmarks)
-      if (hz >= options.minHz && hz <= options.maxHz) frequencies.add(hz)
+      if (hz >= options.minHz && hz <= options.maxHz) required.add(hz)
+
+    // Replace near-coincident seeds and ordinary landmarks with the exact
+    // boundary before thinning. Never merge two required frequencies.
+    const boundaries = [...required].sort((a, b) => a - b)
+    const ordinary = new Set(options.landmarksHz)
+    const removable: number[] = []
+    let right = 1
+    for (const hz of [...frequencies].sort((a, b) => a - b)) {
+      if (required.has(hz)) continue
+      while (boundaries[right]! < hz) right++
+      if (nearFrequency(boundaries[right - 1]!, hz) || nearFrequency(hz, boundaries[right]!))
+        frequencies.delete(hz)
+      else if (!ordinary.has(hz)) removable.push(hz)
+    }
+    for (const hz of required) frequencies.add(hz)
     const excess = frequencies.size - maxPoints
     if (excess > removable.length)
       throw new RangeError('Initial grid and landmarks exceed maxPoints')
@@ -189,6 +201,10 @@ export function logFrequencies(minHz: number, maxHz: number, count: number): num
   return frequencies
 }
 
+export function nearFrequency(a: number, b: number): boolean {
+  return Math.abs(a - b) <= 4 * Number.EPSILON * Math.max(a, b)
+}
+
 function initialFrequencies(
   minHz: number,
   maxHz: number,
@@ -198,11 +214,7 @@ function initialFrequencies(
   const frequencies = logFrequencies(minHz, maxHz, count)
   for (const landmark of landmarks) {
     if (landmark < minHz || landmark > maxHz) continue
-    const nearIndex = frequencies.findIndex(
-      (frequency) =>
-        Math.abs(frequency - landmark) <=
-        4 * Number.EPSILON * Math.max(frequency, landmark),
-    )
+    const nearIndex = frequencies.findIndex((frequency) => nearFrequency(frequency, landmark))
     if (nearIndex > 0 && nearIndex < count - 1)
       frequencies[nearIndex] = landmark
     else if (nearIndex < 0) frequencies.push(landmark)

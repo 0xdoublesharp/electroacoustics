@@ -72,6 +72,8 @@ node scripts/replay-fit-certificate.mjs /path/to/fit.json > "$TMPDIR/FitReplay.l
 
 ## Scope and assumptions
 
+The band replay model assigns unit magnitude to a strictly stable biquad whose normalized numerator and denominator coefficients match exactly. The [filter proofs](Electroacoustics/Filters.lean) show that its denominator cannot vanish on the unit circle. The equality between this shortcut and the unsimplified magnitude quotient is a model assumption. The replay kernel checks the resulting simplified expression.
+
 The proofs concern exact real and complex models. A successful kernel replay certifies the particular band enclosure, standalone duct tuning or speed bound, or supported fit endpoint encoded in the generated Lean file. Runtime dyadic checks cover partial band bounds and can also certify distributed-duct impedance fits. Distributed-duct fits are outside the fit replay script's scope. General TypeScript and V8 binary64 correspondence, the floating search trajectory, and global fit optimality are outside kernel replay. Fit replay proves a weak direction for poor identification and a local first-order bound at the returned point. The runtime fit checker handles the exact deficient-rank count and the search distinction between a stalled step and the iteration limit. [Solver accuracy contracts](../../docs/CONTRACTS.md) · [Invariant tests](../../src/invariants.test.ts) · [High-precision references](../../src/highPrecision.test.ts)
 
 ## Measured impedance spot checks

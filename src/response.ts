@@ -1,6 +1,7 @@
 import type { CircuitInput, CircuitPoint } from './circuit.js'
 import { magnitude } from './complex.js'
 import { driverMotor } from './driverMotor.js'
+import { nearFrequency } from './sampling.js'
 
 export type ResponsePoint = Pick<CircuitPoint, 'frequency' | 'pressurePa' | 'splDb' | 'impedanceOhms'>
 export type ResponseReference = { kind: 'band-peak' } | { kind: 'explicit'; splDb: number }
@@ -31,24 +32,39 @@ export function responseGroupDelayMs(points: readonly Pick<ResponsePoint, 'frequ
     previousHz = frequency
     return magnitude(pressurePa) > 0 ? Math.atan2(pressurePa.im, pressurePa.re) : null
   })
-  const slopes = phase.slice(1).map((right, index) => {
+  const slope = (index: number) => {
     const left = phase[index]!
-    if (right === null || left === null) return null
+    const right = phase[index + 1]
+    if (right == null || left === null) return null
     const delta = right - left
     const width = points[index + 1]!.frequency - points[index]!.frequency
-    const value = -1000 * Math.atan2(Math.sin(delta), Math.cos(delta)) / (2 * Math.PI) / width
+    const angle = Math.atan2(Math.sin(delta), Math.cos(delta))
+    // Two exact boundaries can be a few ULPs apart. Phase roundoff divided
+    // by this gap can dominate both estimates. Share the outer slopes when
+    // there is no appreciable phase change, stopping at pressure nulls.
+    if (nearFrequency(points[index]!.frequency, points[index + 1]!.frequency) &&
+        Math.abs(angle) < Math.sqrt(Number.EPSILON)) return undefined
+    const value = -1000 * angle / (2 * Math.PI) / width
     if (!Number.isFinite(value)) throw new RangeError('Group delay exceeds the supported numeric range')
     return { width, value }
-  })
-  return phase.map((_, index) => {
-    const left = slopes[index - 1]
-    const right = slopes[index]
+  }
+  const delays: (number | null)[] = []
+  let left: ReturnType<typeof slope> = null
+  for (let index = 0; index < phase.length; index++) {
+    const right = slope(index)
+    if (right === undefined) continue
+    let delay = left?.value ?? right?.value ?? null
     if (left && right) {
-      const span = points[index + 1]!.frequency - points[index - 1]!.frequency
-      return left.value * (right.width / span) + right.value * (left.width / span)
+      // Rounded widths can add to Infinity even between finite endpoints.
+      const scale = Math.max(left.width, right.width)
+      const a = left.width / scale
+      const b = right.width / scale
+      delay = left.value * (b / (a + b)) + right.value * (a / (a + b))
     }
-    return left?.value ?? right?.value ?? null
-  })
+    while (delays.length <= index) delays.push(delay)
+    left = right
+  }
+  return delays
 }
 
 /** Low-side upward crossings use the full grid, even when the reference uses a band. */
