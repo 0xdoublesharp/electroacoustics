@@ -3,19 +3,24 @@
 All notable changes to `@0xdoublesharp/electroacoustics` are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [0.2.1] - 2026-12-11
 
 ### Fixed
 
-- Narrow bass EQ can now be evaluated at its center at high sample rates. Stable, exactly flat biquads cancel before band subdivision and certificate replay.
-- Duct speed and Mach calculations account for standing-wave peaks near section ends and avoid losing peaks when pressure and flow are very large.
-- Adaptive sampling keeps exact reserved frequencies and skips intervals with no representable midpoint. Nearby resonance or grid samples no longer distort group delay at a reserved frequency. Sensitivity rejects collapsed frequency grids.
-- Impedance fitting scales trial steps for narrow bounds and rejects malformed measurements and invalid perturbations. Omit optional fit settings to request defaults. New fits reject explicit `null` settings. Version 1 certificates retain their original defaults and search steps during replay, even when a newer trial exceeds the numerical range.
-- Response summaries reject unknown references. Group delay, ripple, and operating ratios report numeric range errors for unrepresentable results.
+- Narrow bass EQ works at its center frequency at high sample rates. Stable biquads with identical numerator and denominator coefficients cancel before band subdivision and certificate replay.
+- Duct speed and Mach calculations capture standing-wave peaks near section ends, including when pressure and flow are very large.
+- Adaptive sweeps keep requested band edges exact without letting nearly coincident samples distort group delay. Intervals with no representable midpoint no longer count as unfinished.
+- Impedance fits use smaller trial steps for noisy measurements and scale them for tight bounds. Version 1 certificates retain their original defaults and search steps during replay, even if a newer trial exceeds the numerical range.
+- Group delay, ripple, and operating ratios report range errors for unrepresentable results.
+
+### Input validation
+
+- Omit optional impedance fit settings to use their defaults. New fits reject explicit `null` settings, malformed measurements, and invalid perturbations.
+- Response summaries reject unknown reference kinds. Sensitivity analysis rejects frequency grids that collapse to duplicate values.
 
 ### Performance
 
-- Reduced integer sizes in exact complex division, shared filter angles and duct transfers, and removed radiation and airspeed calculations from enclosure impedance fitting.
+- Circuit sweeps use smaller integers for exact complex division and reuse filter angles and duct transfers. Enclosure impedance fits skip radiation and airspeed calculations.
 
 ## [0.2.0] - 2026-11-23
 
