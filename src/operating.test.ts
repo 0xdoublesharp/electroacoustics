@@ -129,6 +129,13 @@ describe('operating analysis', () => {
     expect(result.excursion.value).toBeCloseTo(1.36)
   })
 
+  it('rejects overflowing rating ratios and imprecise wiring counts', () => {
+    for (const limits of [{ xmaxMeters: Number.MIN_VALUE }, { ratedPowerWattsPerDriver: Number.MIN_VALUE }])
+      expect(() => analyzeOperatingDrive({ ...source, ...limits }, 800, 8, () => 0)).toThrow(/ratio/)
+    for (const wiring of [{ seriesDriversPerString: 2 ** 53 }, { parallelStrings: 2 ** 53 }])
+      expect(() => analyzeOperatingDrive({ ...source, ...wiring }, 800, 8, () => 0)).toThrow(/wiring/)
+  })
+
   it.each([[0, 8], [800, Infinity]])(
     'rejects invalid nominal drive of %s watts and %s ohms',
     (watts, ohms) => {

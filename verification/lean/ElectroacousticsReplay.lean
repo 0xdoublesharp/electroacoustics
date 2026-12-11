@@ -50,7 +50,12 @@ def biquadMagnitude (stage : Biquad) (phase : Expr) : Expr :=
   let ni := q (stage.b0 - stage.b2) * sine
   let dr := q stage.a1 + asum - asum * versine
   let di := q (1 - stage.a2) * sine
-  .sqrt (sq nr + sq ni) / .sqrt (sq dr + sq di)
+  -- The strict stability inequalities exclude a zero denominator on the
+  -- unit circle (Filters.centered_denominator_ne_zero). Cancel identical
+  -- polynomials before enclosing their quotient over a frequency span.
+  if stage.b0 = 1 ∧ stage.b1 = stage.a1 ∧ stage.b2 = stage.a2 ∧
+      |stage.a2| < 1 ∧ |stage.a1| < 1 + stage.a2 then 1
+  else .sqrt (sq nr + sq ni) / .sqrt (sq dr + sq di)
 
 def filterGain (dsp : Dsp) : Expr :=
   let level : Expr := if dsp.gainDb = 0 then 1 else .exp (q (dsp.gainDb / 20) * .log 10)

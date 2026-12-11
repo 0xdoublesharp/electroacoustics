@@ -1,7 +1,23 @@
 import { describe, expect, it } from 'vitest'
 import * as api from './index'
 
-import { circuitFixture as fixture } from './testFixtures'
+import { circuitFixture as fixture, odeFixture } from './testFixtures'
+
+it('includes an antinode beside the throat in circuit port speed and Mach', () => {
+  const ductPath: api.DuctPath = {
+    count: 2, inletCorrectionMeters: 0.01, outletCorrectionMeters: 0.04,
+    sections: [{ profile: 'conical', lengthMeters: 0.4,
+      inletAreaSquareMeters: 0.005, outletAreaSquareMeters: 0.01 }],
+  }
+  const frequency = 430
+  const reference = odeFixture(ductPath, frequency, 20000)
+  const at = api.createCircuit({ ...fixture, port: { quality: 7, ductPath } })
+  const point = at(frequency)
+  const throatRms = api.magnitude(point.mouthVolumeVelocityM3s) / Math.abs(reference.ratio)
+  const expected = Math.SQRT2 * throatRms * reference.peak
+  expect(point.portVelocityPeakMps / expected).toBeCloseTo(1, 8)
+  expect(point.portMach * fixture.medium.soundSpeedMps / expected).toBeCloseTo(1, 8)
+})
 
 it('accounts for every dissipated watt in a parallel-driver cabinet with lumped or distributed ports', () => {
   const quantity = 4

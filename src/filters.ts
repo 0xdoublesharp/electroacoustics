@@ -1,4 +1,4 @@
-import { centeredBiquad } from './biquadArithmetic.js'
+import { centeredBiquad, isUnity, validateBiquad } from './biquadArithmetic.js'
 import { mul, type Complex } from './complex.js'
 import { dyadicIntervals, verifiedRepresentative } from './dyadicInterval.js'
 import { enclosedOr } from './interval.js'
@@ -45,17 +45,11 @@ function validateFrequency(frequency: number, label: string): void {
     throw new RangeError(`${label} must be finite and greater than zero.`)
 }
 
-function validateBiquad({ b0, b1, b2, a1, a2 }: BiquadCoefficients): void {
-  if (![b0, b1, b2, a1, a2].every(Number.isFinite) || Math.abs(a2) >= 1 ||
-      1 + a2 <= Math.abs(a1))
-    throw new RangeError('Biquad coefficients must be finite with poles strictly inside the unit circle')
-}
-
 /** Normalized, bilinear-transform EQ coefficients. See the W3C Audio EQ Cookbook. */
 export function designBiquad(stage: Readonly<ParametricEq>, sampleRateHz: number): BiquadCoefficients {
   validateFrequency(sampleRateHz, 'Sample rate')
   validateFrequency(stage.frequencyHz, 'EQ frequency')
-  if (stage.frequencyHz >= sampleRateHz / 2 || !Number.isFinite(stage.gainDb))
+  if (2 * stage.frequencyHz >= sampleRateHz || !Number.isFinite(stage.gainDb))
     throw new RangeError('EQ requires a finite gain and frequency below Nyquist')
 
   const amplitude = 10 ** (stage.gainDb / 40)
@@ -100,27 +94,37 @@ export function biquadTransfer(frequencyHz: number, sampleRateHz: number, coeffi
   validateFrequency(sampleRateHz, 'Sample rate')
   if (!Number.isFinite(frequencyHz) || frequencyHz < 0 || 2 * frequencyHz > sampleRateHz)
     throw new RangeError('Biquad frequency must be between DC and Nyquist')
-  validateBiquad(coefficients)
-  const result = enclosedOr(() => {
-    const math = dyadicIntervals
-    const { exact, minus, pi, plus, quotient, square, times, zero } = math
-    const two = exact(2)
-    let versine = zero
-    let sine = zero
-    if (2 * frequencyHz === sampleRateHz) versine = two
-    else if (frequencyHz > 0) {
-      const [sinHalf, cosHalf] = math.firstQuadrant(times(pi, quotient(exact(frequencyHz), exact(sampleRateHz))))
-      versine = times(two, square(sinHalf))
-      sine = times(two, times(sinHalf, cosHalf))
-    }
-    const { numReal, numImag, denReal, denImag } = centeredBiquad(coefficients, versine, sine, math)
-    const norm = plus(square(denReal), square(denImag))
-    const re = quotient(plus(times(numReal, denReal), times(numImag, denImag)), norm)
-    const im = quotient(minus(times(numImag, denReal), times(numReal, denImag)), norm)
-    return { re: verifiedRepresentative(re), im: verifiedRepresentative(im) }
-  }, null)
-  if (result === null) throw new RangeError('Biquad response exceeds the supported numeric range')
-  return result
+  return biquadEvaluator(frequencyHz, sampleRateHz)(coefficients)
+}
+
+// The expensive half-angle enclosure is common to every stage at a frequency.
+function biquadAngle(frequencyHz: number, sampleRateHz: number) {
+  const { exact, firstQuadrant, pi, quotient, square, times, zero } = dyadicIntervals
+  const two = exact(2)
+  if (frequencyHz === 0) return { versine: zero, sine: zero }
+  if (2 * frequencyHz === sampleRateHz) return { versine: two, sine: zero }
+  const [sinHalf, cosHalf] = firstQuadrant(times(pi, quotient(exact(frequencyHz), exact(sampleRateHz))))
+  return { versine: times(two, square(sinHalf)), sine: times(two, times(sinHalf, cosHalf)) }
+}
+
+function biquadEvaluator(frequencyHz: number, sampleRateHz: number) {
+  let angle: ReturnType<typeof biquadAngle>
+  return (coefficients: Readonly<BiquadCoefficients>): Complex => {
+    validateBiquad(coefficients)
+    if (isUnity(coefficients)) return { re: 1, im: 0 }
+    const result = enclosedOr(() => {
+      angle ??= biquadAngle(frequencyHz, sampleRateHz)
+      const { minus, plus, quotient, square, times } = dyadicIntervals
+      const { numReal, numImag, denReal, denImag } =
+        centeredBiquad(coefficients, angle.versine, angle.sine, dyadicIntervals)
+      const norm = plus(square(denReal), square(denImag))
+      const re = quotient(plus(times(numReal, denReal), times(numImag, denImag)), norm)
+      const im = quotient(minus(times(numImag, denReal), times(numReal, denImag)), norm)
+      return { re: verifiedRepresentative(re), im: verifiedRepresentative(im) }
+    }, null)
+    if (result === null) throw new RangeError('Biquad response exceeds the supported numeric range')
+    return result
+  }
 }
 
 /** Fourth-order Linkwitz-Riley voltage transfer using exp(j omega t). */
@@ -240,14 +244,15 @@ export function composeFilters(
   if (chain.digital) {
     const { sampleRateHz, stages } = chain.digital
     validateFrequency(sampleRateHz, 'Sample rate')
-    if (frequency > sampleRateHz / 2) throw new RangeError('Digital filter frequency exceeds Nyquist')
+    if (2 * frequency > sampleRateHz) throw new RangeError('Digital filter frequency exceeds Nyquist')
+    const evaluate = biquadEvaluator(frequency, sampleRateHz)
     for (const stage of stages) {
       const coefficients = stage.kind === 'biquad' ? stage : designBiquad(stage, sampleRateHz)
-      transfer = mul(transfer, biquadTransfer(frequency, sampleRateHz, coefficients))
+      transfer = mul(transfer, evaluate(coefficients))
     }
   }
   const gain = 10 ** (gainDb / 20)
-  const phase = -2 * Math.PI * frequency * delaySeconds
+  const phase = delaySeconds === 0 ? 0 : -2 * Math.PI * frequency * delaySeconds
   const delayed = { re: gain * Math.cos(phase), im: gain * Math.sin(phase) }
   const result = {
     re: transfer.re * delayed.re - transfer.im * delayed.im,

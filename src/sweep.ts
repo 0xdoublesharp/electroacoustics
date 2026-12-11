@@ -16,8 +16,16 @@ export interface SweepOptions extends SamplingOptions {
 
 /** Lossless reference resonance used to seed numerical sampling, not a measured peak. */
 export function referenceResonanceHz(input: CircuitInput): number {
-  // Also ensures a lumped port has a positive area and effective length.
-  createCircuit(input)
+  return prepareSweep(input).resonanceHz
+}
+
+/** Validate and snapshot the circuit once per sweep or sensitivity case. */
+export function prepareSweep(input: CircuitInput) {
+  const evaluate = createCircuit(input)
+  return { evaluate, resonanceHz: resonanceForCircuit(input) }
+}
+
+function resonanceForCircuit(input: CircuitInput): number {
   if (input.port?.ductPath)
     return ductPathTuning(
       input.port.ductPath,
@@ -88,8 +96,7 @@ function filteredPoint(
 }
 
 export function sweepCircuit(input: CircuitInput, options: SweepOptions) {
-  const circuit = createCircuit(input)
-  const resonanceHz = referenceResonanceHz(input)
+  const { evaluate: circuit, resonanceHz } = prepareSweep(input)
   const landmarks = [
     input.driver.fsHz,
     resonanceHz,

@@ -1,9 +1,6 @@
-import {
-  createCircuit,
-  type CircuitInput,
-  type CircuitPoint,
-} from './circuit.js'
-import { referenceResonanceHz } from './sweep.js'
+import type { CircuitInput, CircuitPoint } from './circuit.js'
+import { logFrequencies } from './sampling.js'
+import { prepareSweep } from './sweep.js'
 
 export type SensitivityParameter =
   | 'volumeM3'
@@ -90,9 +87,9 @@ function withParameter(
   }
   return copy
 }
-function summarize(points: CircuitPoint[], input: CircuitInput) {
+function summarize(points: CircuitPoint[], resonanceHz: number) {
   return {
-    referenceResonanceHz: referenceResonanceHz(input),
+    referenceResonanceHz: resonanceHz,
     peakSplDb: Math.max(...points.map((p) => p.splDb)),
     maxExcursionPeakM: Math.max(...points.map((p) => p.coneExcursionPeakM)),
     maxPortMach: Math.max(...points.map((p) => p.portMach)),
@@ -124,37 +121,28 @@ export function analyzeSensitivity(
   const total = variations.reduce((sum, v) => sum + v.values.length, 0)
   if (variations.length > 64 || total > 64)
     throw new RangeError('Sensitivity supports at most 64 scenarios')
-  const baselineCircuit = createCircuit(input)
+  const frequencies = logFrequencies(options.minHz, options.maxHz, count)
+  const { evaluate: baselineCircuit, resonanceHz: baselineResonance } = prepareSweep(input)
   const cases = variations.flatMap((variation) =>
     variation.values.map((value) => {
       const scenario = withParameter(input, variation.parameter, value)
       return {
         parameter: variation.parameter,
         value,
-        input: scenario,
-        evaluate: createCircuit(scenario),
+        ...prepareSweep(scenario),
       }
     }),
   )
-  const frequencies = Array.from({ length: count }, (_, i) =>
-    Math.exp(
-      Math.log(options.minHz) +
-        (i / (count - 1)) * (Math.log(options.maxHz) - Math.log(options.minHz)),
-    ),
-  )
-  frequencies[0] = options.minHz
-  frequencies[count - 1] = options.maxHz
-  for (const source of [input, ...cases.map((c) => c.input)]) {
-    const resonance = referenceResonanceHz(source)
+  for (const resonance of [baselineResonance, ...cases.map((c) => c.resonanceHz)]) {
     if (resonance > options.minHz && resonance < options.maxHz)
       frequencies.push(resonance)
   }
   const grid = [...new Set(frequencies)].sort((a, b) => a - b)
   const points = grid.map(baselineCircuit)
-  const baseline = { points, metrics: summarize(points, input) }
+  const baseline = { points, metrics: summarize(points, baselineResonance) }
   const scenarios = cases.map((scenario, index) => {
     const points = grid.map(scenario.evaluate)
-    const metrics = summarize(points, scenario.input)
+    const metrics = summarize(points, scenario.resonanceHz)
     return {
       id: `scenario-${index + 1}`,
       parameter: scenario.parameter,
@@ -168,20 +156,16 @@ export function analyzeSensitivity(
       ),
     }
   })
-  const ranking = variations
-    .map((v) => ({
-      parameter: v.parameter,
+  const ranking = [...new Set(variations.map((v) => v.parameter))]
+    .map((parameter) => ({
+      parameter,
       maxAbsSplDeltaDb: Math.max(
         0,
         ...scenarios
-          .filter((s) => s.parameter === v.parameter)
+          .filter((s) => s.parameter === parameter)
           .map((s) => s.maxAbsSplDeltaDb),
       ),
     }))
-    .filter(
-      (entry, i, list) =>
-        list.findIndex((other) => other.parameter === entry.parameter) === i,
-    )
     .sort((a, b) => b.maxAbsSplDeltaDb - a.maxAbsSplDeltaDb)
   return {
     baseline,

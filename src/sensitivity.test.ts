@@ -82,6 +82,21 @@ describe('explicit sensitivity scenarios', () => {
     expect(scenario.points[0]).toEqual(api.createCircuit(circuitFixture)(50))
     expect(scenario.maxAbsSplDeltaDb).toBeGreaterThan(0)
   })
+  it('rejects grids that would round a seed outside the requested band', () => {
+    expect(() => api.analyzeSensitivity(circuitFixture, [], {
+      minHz: 80, maxHz: 80.00000000000001, points: 3,
+    })).toThrow(/numerical resolution/)
+  })
+
+  it('combines repeated parameter variations in a single ranked maximum', () => {
+    const result = api.analyzeSensitivity(circuitFixture, [
+      { parameter: 'volumeM3', values: [circuitFixture.volumeM3] },
+      { parameter: 'volumeM3', values: [0.03] },
+    ], { minHz: 10, maxHz: 100, points: 3 })
+    expect(result.ranking).toEqual([{
+      parameter: 'volumeM3', maxAbsSplDeltaDb: result.scenarios[1]!.maxAbsSplDeltaDb,
+    }])
+  })
   it('scales distributed physical lengths while preserving end corrections and input ownership', () => {
     const path: api.DuctPath = {
       count: 1,

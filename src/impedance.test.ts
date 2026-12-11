@@ -52,6 +52,52 @@ it('fits paired impedance sweeps against a separately computed moving-mass model
   expect(api.verifyDriverImpedanceFitCertificate(request, null!)).toBe(false)
 })
 
+it('reaches a certified stationary point for the noisy paired sweeps in the README', () => {
+  const { medium } = circuitFixture
+  const driver = { ...circuitFixture.driver, leHenries: 0.0007 }
+  const free = api.createDriverImpedance(driver, medium)
+  const loaded = api.createDriverImpedance(driver, medium, condition)
+  const grid = Array.from({ length: 48 }, (_, i) => 8 * 2 ** (i / 9))
+  const freeAir = grid.map((frequency, i) => ({
+    frequency, impedanceOhms: api.add(free(frequency), api.c(0.03 * Math.sin(i * 1.7))),
+  }))
+  const samples = grid.map((frequency, i) => ({
+    frequency, impedanceOhms: api.add(loaded(frequency), api.c(0, 0.03 * Math.cos(i * 1.1))),
+  }))
+  const request = { initial: { ...driver, fsHz: 28, vasM3: 0.10, qms: 6.5 },
+    medium, freeAir, perturbed: { condition, samples } }
+  const fit = api.fitDriverImpedance(request)
+  expect(fit.status).toBe('stationary')
+  expect(fit.converged).toBe(true)
+  expect(fit.projectedGradient).toBeLessThanOrEqual(1e-9)
+  expect(fit.driver.fsHz).toBeCloseTo(driver.fsHz, 1)
+  expect(api.verifyDriverImpedanceFitCertificate(request, jsonCertificate(fit.certificate))).toBe(true)
+})
+
+it('rejects unknown conditions and missing perturbations before fitting or replay', () => {
+  const { driver, medium } = circuitFixture
+  const at = api.createDriverImpedance(driver, medium)
+  const freeAir = [15, 22, 38, 82].map((frequency) => ({ frequency, impedanceOhms: at(frequency) }))
+  const request = { initial: driver, medium, freeAir, perturbed: { condition, samples: freeAir } }
+  expect(() => api.createDriverImpedance(driver, medium, { kind: 'addedMass' } as never)).toThrow(/condition/)
+  expect(() => api.createDriverImpedance(driver, medium, null!)).toThrow(/condition/)
+  // A perturbation below binary64 resolution produces two identical sweeps.
+  // Rebinding that endpoint must not certify an invalid second condition.
+  const tiny = { ...request, perturbed: { condition: { ...condition, massKg: Number.MIN_VALUE }, samples: freeAir } }
+  const certificate = jsonCertificate(api.fitDriverImpedance(tiny).certificate)
+  expect(api.verifyDriverImpedanceFitCertificate(tiny, certificate)).toBe(true)
+  for (const invalid of [{ kind: 'addedMass' }, { kind: 'free-air' }, undefined]) {
+    const bad = { ...request, perturbed: { condition: invalid as never, samples: freeAir } }
+    expect(() => api.fitDriverImpedance(bad)).toThrow(/condition/)
+    expect(api.verifyDriverImpedanceFitCertificate(bad, { ...certificate, request: exactFit.impedanceFitRequest(bad) }))
+      .toBe(false)
+  }
+  // A range from another tool may contain its own starting value. It cannot
+  // override the driver supplied by the caller or bypass the bounds check.
+  const fsHz = { initial: 30, min: 29, max: 31 }
+  expect(() => api.fitDriverImpedance({ ...request, bounds: { fsHz } })).toThrow(/bounds/)
+})
+
 it('fits an enclosure loss from measured magnitude and returns per-point residuals', () => {
   const measured = api.createCircuit({ ...circuitFixture, leakageQuality: 15 })
   const samples = frequencies.map((frequency) => ({ frequency,
@@ -62,6 +108,17 @@ it('fits an enclosure loss from measured magnitude and returns per-point residua
   expect(fit.input.leakageQuality).toBeCloseTo(15, 4)
   expect(fit.residuals).toHaveLength(frequencies.length)
   expect(fit.rmsRelativeError).toBeLessThan(1e-8)
+  expect(api.verifyEnclosureImpedanceFitCertificate(initial, samples, bounds, jsonCertificate(fit.certificate))).toBe(true)
+})
+
+it('fits electrical data independently of numerical limits on radiated pressure', () => {
+  const samples = enclosureSamples(circuitFixture)
+  const initial = { ...circuitFixture, volumeM3: 0.06, distanceM: 1e-310 }
+  expect(() => api.createCircuit(initial)(40)).toThrow(/finite numerical support/)
+  const bounds = [{ parameter: 'volumeM3' as const, min: 0.04, max: 0.1 }]
+  const fit = api.fitEnclosureImpedance(initial, samples, bounds)
+  expect(fit.status).toBe('residual-target')
+  expect(fit.input.volumeM3).toBeCloseTo(circuitFixture.volumeM3, 8)
   expect(api.verifyEnclosureImpedanceFitCertificate(initial, samples, bounds, jsonCertificate(fit.certificate))).toBe(true)
 })
 
@@ -90,6 +147,11 @@ it('matches the sealed circuit and checks measurement inputs and numeric limits'
   expect(() => api.createDriverImpedance(driver, medium, { kind: 'added-mass', massKg: 0 })).toThrow(/mass/)
   expect(() => api.createDriverImpedance(driver, medium, { kind: 'sealed-box', volumeM3: 0 })).toThrow(/volume/)
   expect(() => api.impedanceResiduals([], driverAt)).toThrow(/samples/)
+  expect(() => api.impedanceResiduals(Array(1), driverAt)).toThrow(/sample/)
+  expect(() => api.impedanceResiduals([{ frequency, impedanceOhms: null! }], driverAt)).toThrow(/sample/)
+  for (const invalid of [{ re: '6', im: 1 }, { re: 6, im: null }])
+    expect(() => api.impedanceResiduals([{ frequency, impedanceOhms: invalid as never }], driverAt)).toThrow(/sample/)
+  expect(() => api.impedanceResiduals(Array(4097), driverAt)).toThrow(/4096/)
   expect(() => api.impedanceResiduals([{ frequency, impedanceOhms: 0 }], driverAt)).toThrow(/sample/)
   expect(() => api.impedanceResiduals([{ frequency, impedanceOhms: 1 }], () => api.c(Infinity))).toThrow(/numeric support/)
 })
@@ -127,6 +189,11 @@ it('rejects ambiguous loss fits and enforces bounds, geometry, and iteration bud
   expect(lowerFit.status).toBe('bound-constrained')
   expect(api.verifyEnclosureImpedanceFitCertificate(startAboveTarget, samples, lower, jsonCertificate(lowerFit.certificate))).toBe(true)
   expect(() => api.fitEnclosureImpedance(initial, samples, [bounds], { maxIterations: 0 })).toThrow(/budget/)
+  expect(() => api.fitEnclosureImpedance(initial, samples, [bounds], { tolerance: null! })).toThrow(/tolerance/)
+  expect(() => api.fitEnclosureImpedance(initial, [null!, ...samples], [bounds])).toThrow(/sample/)
+  expect(() => api.fitEnclosureImpedance(initial, Array(4097), [bounds])).toThrow(/4096/)
+  for (const parameters of [null!, Array(1), [null!]])
+    expect(() => api.fitEnclosureImpedance(initial, samples, parameters)).toThrow(RangeError)
   expect(() => api.fitEnclosureImpedance(initial, samples, [{ ...bounds, max: 3 }])).toThrow(/bounds/)
   expect(() => api.fitEnclosureImpedance(initial, samples, [bounds, { ...bounds, parameter: 'absorptionQuality' }])).toThrow(/identifiable/)
   expect(() => api.fitEnclosureImpedance(initial, samples, [{ ...bounds, parameter: 'effectiveLengthM' }])).toThrow(/geometry/)
@@ -134,6 +201,30 @@ it('rejects ambiguous loss fits and enforces bounds, geometry, and iteration bud
   const driverOptions = { initial: driver, medium, freeAir: samples, perturbed: { condition, samples } }
   expect(() => api.fitDriverImpedance({ ...driverOptions, freeAir: samples.slice(0, 3) })).toThrow(/distinct frequencies/)
   expect(() => api.fitDriverImpedance({ ...driverOptions, bounds: { fsHz: { min: 0, max: 35 } } })).toThrow(/positive/)
+})
+
+it('replays stopped v1 endpoints from the original probe and still checks the search history', () => {
+  const initial = { ...circuitFixture, leakageQuality: 7 }
+  const samples = [
+    { frequency: 25, impedanceOhms: 10 }, { frequency: 40, impedanceOhms: 30 },
+    { frequency: 70, impedanceOhms: 8 },
+  ]
+  const bounds = [{ parameter: 'leakageQuality' as const, min: 2, max: 30 }]
+  // The v0.2.0 one-sided 1e-5 probe reached this point on its fourth trial.
+  const values = [4.654392268409677]
+  const sweeps = exactFit.enclosureFitSweeps(initial, samples, ['leakageQuality'], bounds, values)
+  const diagnostics = exactFit.evaluateImpedanceFit(sweeps, bounds, values)
+  for (const options of [{ maxIterations: 4 }, { normalizedStepTolerance: 0.01 }]) {
+    const request = exactFit.impedanceFitRequest(initial, samples, bounds, options)
+    const stopped = options.maxIterations === undefined
+    const { certificate } = exactFit.certifyImpedanceFit(diagnostics, 'enclosure', request, values, 1e-9, stopped, 1)
+    const verify = (candidate: api.ImpedanceFitCertificate) =>
+      api.verifyEnclosureImpedanceFitCertificate(initial, samples, bounds, candidate, options)
+    expect(certificate.status).toBe(stopped ? 'stalled' : 'iteration-limit')
+    expect(verify(jsonCertificate(certificate))).toBe(true)
+    expect(verify({ ...certificate, status: stopped ? 'iteration-limit' : 'stalled' })).toBe(false)
+    expect(verify({ ...certificate, values: [values[0]! + 0.001] })).toBe(false)
+  }
 })
 
 it('distinguishes a noisy local fit from a stopped step with a nonzero gradient', () => {

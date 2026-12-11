@@ -8,7 +8,8 @@ export interface DyadicInterval {
 }
 
 const precision = 160
-const scale = 1n << BigInt(precision)
+const shiftBits = BigInt(precision)
+const scale = 1n << shiftBits
 const zero = { lo: 0n, hi: 0n }
 const one = { lo: scale, hi: scale }
 
@@ -43,8 +44,9 @@ function times(a: DyadicInterval, b: DyadicInterval): DyadicInterval {
   const q = a.lo * b.hi
   const r = a.hi * b.lo
   const s = a.hi * b.hi
-  return { lo: floor(min(min(p, q), min(r, s)), scale),
-    hi: ceil(max(max(p, q), max(r, s)), scale) }
+  // Arithmetic shift is exact floor division by 2^precision, even below zero.
+  return { lo: min(min(p, q), min(r, s)) >> shiftBits,
+    hi: -(-max(max(p, q), max(r, s)) >> shiftBits) }
 }
 
 function quotient(a: DyadicInterval, b: DyadicInterval): DyadicInterval {
@@ -56,7 +58,7 @@ function quotient(a: DyadicInterval, b: DyadicInterval): DyadicInterval {
 function square(a: DyadicInterval): DyadicInterval {
   const near = max(0n, max(a.lo, -a.hi))
   const far = max(-a.lo, a.hi)
-  return { lo: floor(near * near, scale), hi: ceil(far * far, scale) }
+  return { lo: (near * near) >> shiftBits, hi: -(-(far * far) >> shiftBits) }
 }
 
 function integerSqrt(value: bigint): bigint {
@@ -109,7 +111,9 @@ function firstQuadrant(angle: DyadicInterval): [DyadicInterval, DyadicInterval] 
       polynomial = plus(one, quotient(times(negativeSquare, polynomial),
         exact(exponent * (exponent - 1))))
     }
-    return plus(times(polynomial, degree === 0 ? one : argument), taylorError)
+    // For 0 ≤ x ≤ 2, the first omitted terms x^24/24! and x^25/25!
+    // are both ≤ x·2^-55. A fixed absolute error swamps narrow LF filters.
+    return plus(times(polynomial, degree === 0 ? one : argument), times(argument, taylorError))
   }
   const left = max(0n, angle.lo)
   const right = min(ceil(pi.hi, 2n), angle.hi)

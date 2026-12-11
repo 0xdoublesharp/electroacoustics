@@ -250,6 +250,17 @@ export function ductPathPeakVelocityRatio(
   density: number,
 ): number {
   const transfer = ductPathImpedance(path, frequency, soundSpeed, density)
+  return peakVelocityForTransfer(path, frequency, soundSpeed, density, transfer)
+}
+
+/** Reuse the validated transfer when a circuit needs both impedance and airspeed. */
+export function peakVelocityForTransfer(
+  path: DuctPath,
+  frequency: number,
+  soundSpeed: number,
+  density: number,
+  transfer: ReturnType<typeof ductPathImpedance>,
+): number {
   const omega = 2 * Math.PI * frequency
   const { k, sectionDensity } = sectionMedium(path, omega, soundSpeed, density)
   // Set per-duct mouth flow to one. Pressure is purely imaginary because the
@@ -262,71 +273,69 @@ export function ductPathPeakVelocityRatio(
   let totalSamples = 0
   for (let i = path.sections.length - 1; i >= 0; i--) {
     const section = path.sections[i]!
-    const areaAt = (fraction: number) =>
-      section.profile === 'exponential'
-        ? section.inletAreaSquareMeters *
-          (section.outletAreaSquareMeters / section.inletAreaSquareMeters) **
-            fraction
-        : (Math.sqrt(section.inletAreaSquareMeters) +
-            (Math.sqrt(section.outletAreaSquareMeters) -
-              Math.sqrt(section.inletAreaSquareMeters)) *
-              fraction) **
-          2
-    const velocityAt = (fraction: number) => {
-      if (fraction >= 1) return Math.abs(flow) / section.outletAreaSquareMeters
-      const area = areaAt(fraction)
-      const m = sectionMatrix(
-        {
-          ...section,
-          lengthMeters: section.lengthMeters * (1 - fraction),
-          inletAreaSquareMeters: area,
-        },
-        omega,
-        k,
-        sectionDensity,
-      )
-      return Math.abs(m.d * flow - m.c * pressure) / area
-    }
-    // Resolve both oscillatory phase and area change. Refine each sampled local
-    // maximum to avoid missing an antinode between samples. Cost grows with
-    // acoustic length, rather than using a fixed fine mesh for every UI update.
+    const { lengthMeters: length, inletAreaSquareMeters: inlet, outletAreaSquareMeters: outlet } = section
+    // Retain the same acoustic-length and taper limits for all profiles.
     const samples = Math.max(
       16,
-      Math.ceil(k * section.lengthMeters * 8),
-      Math.ceil(
-        Math.abs(
-          Math.log(
-            section.outletAreaSquareMeters / section.inletAreaSquareMeters,
-          ),
-        ) * 16,
-      ),
+      Math.ceil(k * length * 8),
+      Math.ceil(Math.abs(Math.log(outlet / inlet)) * 16),
     )
     totalSamples += samples + 1
     if (samples > 4096 || totalSamples > 16384)
       throw new RangeError(
         'Duct velocity requires too many samples: shorten path or reduce frequency',
       )
-    const values = Array.from({ length: samples + 1 }, (_, j) =>
-      velocityAt(j / samples),
-    )
-    peak = Math.max(peak, ...values)
-    for (let j = 1; j < samples; j++) {
-      if (values[j]! < values[j - 1]! || values[j]! < values[j + 1]!) continue
-      let lo = (j - 1) / samples,
-        hi = (j + 1) / samples
-      for (let n = 0; n < 32; n++) {
-        const left = lo + (hi - lo) / 3,
-          right = hi - (hi - lo) / 3
-        if (velocityAt(left) < velocityAt(right)) lo = left
-        else hi = right
-      }
-      peak = Math.max(peak, velocityAt((lo + hi) / 2))
-    }
     const m = sectionMatrix(section, omega, k, sectionDensity)
-    ;[pressure, flow] = [
-      m.a * pressure + m.b * flow,
-      m.d * flow - m.c * pressure,
-    ]
+    const inletPressure = m.a * pressure + m.b * flow
+    const inletFlow = m.d * flow - m.c * pressure
+    peak = Math.max(peak, Math.abs(inletFlow) / inlet, Math.abs(flow) / outlet)
+    if (inlet === outlet) {
+      // At distance x back from the mouth, U = flow cos(kx) + b sin(kx).
+      // |U| reaches its amplitude at atan2(b, flow) modulo pi.
+      const b = -pressure * (inlet * k / (omega * sectionDensity))
+      const phase = Math.atan2(b, flow)
+      const first = phase < 0 ? phase + Math.PI : phase
+      if (first <= k * length) peak = Math.max(peak, Math.hypot(flow, b) / inlet)
+    } else {
+      // u = U/S and p = jP give u' = k²P/(omega rho) - (S'/S)u.
+      // Bracket maxima by the sign of (u²)' so even the first and last
+      // cells can contain a peak higher than both sampled endpoints.
+      const logRatio = Math.log(outlet / inlet)
+      const start = Math.sqrt(inlet)
+      const change = Math.sqrt(outlet) - start
+      const slope = (area: number, p: number, uFlow: number) => {
+        const velocity = uFlow / area
+        const logSlope = section.profile === 'exponential'
+          ? logRatio / length : (2 * change) / (length * Math.sqrt(area))
+        return velocity * ((k * k / (omega * sectionDensity)) * p - logSlope * velocity)
+      }
+      const probe = (fraction: number) => {
+        const area = section.profile === 'exponential'
+          ? inlet * Math.exp(logRatio * fraction) : (start + change * fraction) ** 2
+        const t = sectionMatrix(
+          { ...section, lengthMeters: length * (1 - fraction), inletAreaSquareMeters: area },
+          omega, k, sectionDensity,
+        )
+        const localFlow = t.d * flow - t.c * pressure
+        peak = Math.max(peak, Math.abs(localFlow) / area)
+        return slope(area, t.a * pressure + t.b * flow, localFlow)
+      }
+      let previous = slope(inlet, inletPressure, inletFlow)
+      for (let j = 1; j <= samples; j++) {
+        const next = j === samples ? slope(outlet, pressure, flow) : probe(j / samples)
+        if (previous > 0 && next < 0) {
+          let lo = (j - 1) / samples, hi = j / samples
+          for (let n = 0; n < 24; n++) {
+            const mid = (lo + hi) / 2
+            if (probe(mid) > 0) lo = mid
+            else hi = mid
+          }
+        }
+        previous = next
+      }
+    }
+    pressure = inletPressure
+    flow = inletFlow
   }
   const result = (peak * Math.abs(transfer.mouthFlowRatio.re)) / path.count
   finiteResult(result)

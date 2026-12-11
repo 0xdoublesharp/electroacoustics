@@ -165,6 +165,28 @@ it.each(['conical', 'exponential'] as const)('encloses the first physical tuning
 })
 
 describe('internal duct velocity maxima', () => {
+  it('finds a straight-pipe antinode just inside the throat with outlet inertance', () => {
+    const p = { ...path(), outletCorrectionMeters: 0.04 }
+    const frequency = 398
+    const k = 2 * Math.PI * frequency / 343
+    // Measured from the mouth, U(x) is proportional to cos(kx + atan(k Lout)).
+    const inletPhase = k * 0.4 + Math.atan(k * p.outletCorrectionMeters)
+    expect(inletPhase).toBeGreaterThan(Math.PI)
+    const ratio = 1 / (0.005 * Math.abs(Math.cos(inletPhase)))
+    expect(ductPathPeakVelocityRatio(p, frequency, 343, 1.2)).toBeCloseTo(ratio, 10)
+  })
+
+  it.each([
+    ['conical', 0.01, 430],
+    ['exponential', 0.008, 260],
+  ] as const)('finds an antinode inside an endpoint cell of a %s duct', (profile, outlet, frequency) => {
+    const p = { ...path(profile, outlet), outletCorrectionMeters: 0.04 }
+    const reference = odeFixture(p, frequency, 20000)
+    const endpoints = Math.max(1 / 0.005, Math.abs(reference.ratio) / outlet)
+    expect(reference.peak).toBeGreaterThan(endpoints * 1.001)
+    expect(ductPathPeakVelocityRatio(p, frequency, 343, 1.2) / reference.peak).toBeCloseTo(1, 8)
+  })
+
   it('finds an interior antinode hidden by large mouth and throat endpoints', () => {
     const p = antinodePath()
     const f = 343 / (2 * 0.6)

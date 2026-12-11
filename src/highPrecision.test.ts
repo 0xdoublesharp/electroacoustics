@@ -255,6 +255,8 @@ it('meets the biquad per-component 2^-40 contract at nulls, endpoints, and near 
     [{ kind: 'biquad', b0: 1, b1: -2, b2: 1, a1: -nearDc, a2: -a2 }, [0, 1e-7, 0.01, 24000]],
     [{ kind: 'biquad', b0: 1e-10, b1: 2e-10, b2: 1e-10, a1: nearDc, a2: -a2 }, [0, 24000 - 1e-7, 24000]],
     [{ kind: 'biquad', b0: 0, b1: 0, b2: 0, a1: 0, a2 }, [0, 12000, 24000]],
+    [{ kind: 'biquad', b0: 1, b1: 0, b2: 0, a1: -1 + 2 ** -48, a2: 0 }, [1e-11]],
+    [designBiquad({ kind: 'peaking', frequencyHz: 20, gainDb: 6, q: 60 }, sampleRate), [19.99, 20, 20.01]],
   ]
   for (const [coefficients, frequencies] of cases) {
     const { b0, b1, b2, a1, a2 } = coefficients

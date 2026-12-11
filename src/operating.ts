@@ -145,8 +145,8 @@ function validateSource(source: OperatingSource): void {
     !positive(source.dcResistancePerDriver) ||
     !positive(source.seriesDriversPerString) ||
     !positive(source.parallelStrings) ||
-    !Number.isInteger(source.seriesDriversPerString) ||
-    !Number.isInteger(source.parallelStrings) ||
+    !Number.isSafeInteger(source.seriesDriversPerString) ||
+    !Number.isSafeInteger(source.parallelStrings) ||
     source.points.length === 0
   )
     throw new RangeError(
@@ -178,6 +178,13 @@ function collect(
   if (!Number.isFinite(value))
     throw new RangeError('Operating drive exceeds the supported numeric range.')
   if (value > max.value) Object.assign(max, { value, frequency })
+}
+
+function ratingRatio(value: number, rating: number): number | null {
+  if (!positive(rating)) return null
+  const ratio = value / rating
+  if (!Number.isFinite(ratio)) throw new RangeError('Operating ratio exceeds the supported numeric range.')
+  return ratio
 }
 
 /** Small-signal sinusoidal estimates, not a temperature or limiter model. */
@@ -239,15 +246,11 @@ export function analyzeOperatingDrive(
     minHz: source.points[0]!.frequency,
     maxHz: source.points.at(-1)!.frequency,
     excursion,
-    excursionRatio: positive(source.xmaxMeters)
-      ? excursion.value / source.xmaxMeters
-      : null,
+    excursionRatio: ratingRatio(excursion.value, source.xmaxMeters),
     portVelocity,
     portMach,
     coilLossWattsPerDriver,
-    nominalRatingRatio: positive(source.ratedPowerWattsPerDriver)
-      ? wattsPerDriver / source.ratedPowerWattsPerDriver
-      : null,
+    nominalRatingRatio: ratingRatio(wattsPerDriver, source.ratedPowerWattsPerDriver),
   }
 }
 

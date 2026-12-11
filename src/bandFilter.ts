@@ -1,5 +1,5 @@
-import { centeredBiquad } from './biquadArithmetic.js'
-import { biquadTransfer, designBiquad, type FilterChain } from './filters.js'
+import { centeredBiquad, isUnity, validateBiquad } from './biquadArithmetic.js'
+import { designBiquad, type FilterChain } from './filters.js'
 import type { IntervalMath } from './interval.js'
 
 export function bandFilter<T>(filter: Readonly<FilterChain> = {}, maxHz: number, math: IntervalMath<T>) {
@@ -12,15 +12,16 @@ export function bandFilter<T>(filter: Readonly<FilterChain> = {}, maxHz: number,
       [highpassHz, lowpassHz].some((cutoff) =>
         cutoff !== undefined && (!Number.isFinite(cutoff) || cutoff <= 0)))
     throw new RangeError('Invalid band filter settings')
+  if (digital && (!Number.isFinite(digital.sampleRateHz) || digital.sampleRateHz <= 0 ||
+      2 * maxHz > digital.sampleRateHz))
+    throw new RangeError('Band filter requires positive sample rate and frequencies at or below Nyquist')
+  // Identical numerator and denominator polynomials cancel exactly. Bounding
+  // them independently otherwise widens a flat stage near its pole pair.
   const stages = digital?.stages.map((stage) => {
     if (stage.kind !== 'biquad') return designBiquad(stage, digital.sampleRateHz)
-    biquadTransfer(0, digital.sampleRateHz, stage)
+    validateBiquad(stage)
     return stage
-  }) ?? []
-  const sampleRate = digital?.sampleRateHz
-  if (sampleRate !== undefined &&
-      (!Number.isFinite(sampleRate) || sampleRate <= 0 || 2 * maxHz > sampleRate))
-    throw new RangeError('Band filter requires positive sample rate and frequencies at or below Nyquist')
+  }).filter((stage) => !isUnity(stage)) ?? []
 
   if (stages.some(({ b0, b1, b2 }) => b0 === 0 && b1 === 0 && b2 === 0)) return null
   const fixedGain = gainDb === 0 ? one : exp(times(quotient(exact(gainDb), exact(20)), ln10))
@@ -34,8 +35,8 @@ export function bandFilter<T>(filter: Readonly<FilterChain> = {}, maxHz: number,
     }
     if (lowpassHz !== undefined)
       gain = times(gain, quotient(one, plus(one, fourth(quotient(frequency, exact(lowpassHz))))))
-    if (sampleRate !== undefined) {
-      const [sinHalf, cosHalf] = firstQuadrant(times(pi, quotient(frequency, exact(sampleRate))))
+    if (stages.length > 0) {
+      const [sinHalf, cosHalf] = firstQuadrant(times(pi, quotient(frequency, exact(digital!.sampleRateHz))))
       const versine = times(two, square(sinHalf))
       const sine = times(two, times(sinHalf, cosHalf))
       for (const stage of stages) {

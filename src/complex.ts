@@ -16,14 +16,19 @@ export const mul = (a: Complex, b: Complex): Complex =>
 export function div(a: Complex, b: Complex): Complex {
   if (![a.re, a.im, b.re, b.im].every(Number.isFinite))
     throw new RangeError('Complex division exceeds the supported numeric range')
-  const integer = (value: number) => {
-    const { significand, exponent } = binary64Dyad(value)
-    return significand << BigInt(exponent + 1074)
+  // The common power of two cancels in the quotient. Align to the smallest
+  // nonzero component's exponent so ordinary phasors need no subnormal padding.
+  const parts = [a.re, a.im, b.re, b.im].map(binary64Dyad)
+  let base = 1024
+  for (const { significand, exponent } of parts)
+    if (significand !== 0n) base = Math.min(base, exponent)
+  const integer = (index: number) => {
+    const { significand, exponent } = parts[index]!
+    return significand << BigInt(exponent - base)
   }
-  const [ar, ai, br, bi] = [integer(a.re), integer(a.im), integer(b.re), integer(b.im)]
+  const ar = integer(0), ai = integer(1), br = integer(2), bi = integer(3)
   const denominator = br * br + bi * bi
   if (denominator === 0n) throw new RangeError('Complex division exceeds the supported numeric range')
-  // The common factor 2⁻²¹⁴⁸ cancels before either component is rounded.
   const re = roundRatio(ar * br + ai * bi, denominator)
   const im = roundRatio(ai * br - ar * bi, denominator)
   if (!Number.isFinite(re) || !Number.isFinite(im))

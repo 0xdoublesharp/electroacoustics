@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -108,6 +108,7 @@ try {
 
     const eq: BandOutputLimitOptions = { minHz: 30, maxHz: 80, maxAmplifierVoltageRms: 20, filter: {
       digital: { sampleRateHz: 48000, stages: [
+        { kind: 'peaking', frequencyHz: 35, q: 2, gainDb: 0 },
         { kind: 'peaking', frequencyHz: 51, q: 60, gainDb: 20 * Math.log10(1.36) },
       ] },
     } }
@@ -230,9 +231,16 @@ try {
       'fit-enclosure': enclosureCertificate, 'fit-poorly-identified': weakCertificate,
     }))
   `)
+  // The README examples share one module. Check the snippets users actually copy
+  // against the declarations and runtime shipped in the installed tarball.
+  const readme = readFileSync(join(consumer, 'node_modules', pack.name, 'README.md'), 'utf8')
+  const examples = Array.from(readme.matchAll(/^```ts\r?\n([\s\S]*?)^```/gm), (match) => match[1])
+  assert.ok(examples.length > 0, 'Expected TypeScript examples in the installed README')
+  writeFileSync(join(consumer, 'examples.mts'), examples.join('\n'))
   execFileSync(process.execPath, [
-    tsc, '--strict', '--module', 'NodeNext', '--target', 'ES2022', '--ignoreConfig', 'consumer.mts',
+    tsc, '--strict', '--module', 'NodeNext', '--target', 'ES2022', '--ignoreConfig', 'consumer.mts', 'examples.mts',
   ], { cwd: consumer, stdio: 'inherit' })
+  execFileSync(process.execPath, ['examples.mjs'], { cwd: consumer, stdio: ['ignore', 'ignore', 'inherit'] })
   const certificates = JSON.parse(execFileSync(process.execPath, ['consumer.mjs'], { cwd: consumer, encoding: 'utf8' }))
   const writeCertificate = (path, name) => writeFileSync(path, JSON.stringify(certificates[name]) + '\n')
   const replayDir = process.env.ELECTROACOUSTICS_REPLAY_DIR

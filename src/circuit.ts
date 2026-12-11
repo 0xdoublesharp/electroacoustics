@@ -11,7 +11,7 @@ import {
 import {
   ductPathEquivalentLength,
   ductPathImpedance,
-  ductPathPeakVelocityRatio,
+  peakVelocityForTransfer,
   type DuctPath,
 } from './ductAcoustics.js'
 import { passiveRadiatorTuningHz, radiatorParameters, type PassiveRadiator } from './passiveRadiator.js'
@@ -84,6 +84,16 @@ const quality = (n: number) => positive(n) || n === Infinity
 export function createCircuit(
   source: CircuitInput,
 ): (frequencyHz: number) => CircuitPoint {
+  return prepareCircuit(source).pointAt
+}
+
+/** Fitting needs the electrical solve without radiation or spatial peak searches. */
+export function createCircuitImpedance(source: CircuitInput): (frequencyHz: number) => Complex {
+  const { electrical } = prepareCircuit(source)
+  return (frequency) => electrical(frequency).impedance
+}
+
+function prepareCircuit(source: CircuitInput) {
   const input: CircuitInput = {
     ...source,
     driver: { ...source.driver },
@@ -191,7 +201,8 @@ export function createCircuit(
   if (![cms, mms, rms, blSquared, cab, omega0, characteristic].every(positive))
     throw new RangeError('Circuit parameters exceed finite numerical support')
 
-  return (frequency: number): CircuitPoint => {
+  const drive = (voltageRms * bl) / series
+  function electrical(frequency: number) {
     if (!positive(frequency))
       throw new RangeError('Frequency must be finite and positive')
     const omega = 2 * Math.PI * frequency
@@ -224,28 +235,30 @@ export function createCircuit(
       mul(zElectrical, mechanicalNumerator),
       mul(c(blSquared), yTotal),
     )
-    const drive = (voltageRms * bl) / series
-    const velocity = div(mul(c(drive), yTotal), denominator)
     const current = div(
       mul(c((voltageRms * parallel) / series), mechanicalNumerator),
       denominator,
     )
     const impedance = div(c(voltageRms), current)
+    return { omega, duct, yPort, radiatorImpedance, yTotal, denominator, current, impedance }
+  }
+
+  function pointAt(frequency: number): CircuitPoint {
+    const { omega, duct, yPort, radiatorImpedance, yTotal, denominator, current, impedance } = electrical(frequency)
+    const velocity = div(mul(c(drive), yTotal), denominator)
     const coneFlow = mul(velocity, c(driver.sdM2 * quantity))
-    const throatFlow = div(
-      mul(c(drive * driver.sdM2 * quantity), yPort),
-      denominator,
-    )
+    const throatFlow = port
+      ? div(mul(c(drive * driver.sdM2 * quantity), yPort), denominator)
+      : c(0)
     const mouthFlow = mul(
       duct ? mul(throatFlow, duct.mouthFlowRatio) : throatFlow,
       c(-1),
     )
     // Leaks vent to the room and radiate (Small 1973: U0 = UD + UP + UL);
     // absorption stays inside the cavity.
-    const leakFlow = div(
-      mul(c(-drive * driver.sdM2 * quantity * leakAdmittance), radiatorImpedance),
-      denominator,
-    )
+    const leakFlow = leakAdmittance === 0
+      ? c(0)
+      : div(mul(c(-drive * driver.sdM2 * quantity * leakAdmittance), radiatorImpedance), denominator)
     const radiatorFlow = radiatorModel ? div(c(-drive * driver.sdM2 * quantity * radiatorModel.areaTerm), denominator) : c(0)
     const radiatorTravel = radiator && radiatorModel
       ? (Math.SQRT2 * magnitude(radiatorFlow)) / (omega * radiator.sdM2 * radiatorModel.quantity) : 0
@@ -257,8 +270,8 @@ export function createCircuit(
       ? 0
       : Math.SQRT2 *
         magnitude(throatFlow) *
-        (path
-          ? ductPathPeakVelocityRatio(path, frequency, speed, rho)
+        (path && duct
+          ? peakVelocityForTransfer(path, frequency, speed, rho, duct)
           : 1 / area)
     const result = {
       frequency,
@@ -297,4 +310,5 @@ export function createCircuit(
       )
     return result
   }
+  return { electrical, pointAt }
 }

@@ -1,4 +1,4 @@
-import { createCircuit, type CircuitInput, type ThieleSmallDriver } from './circuit.js'
+import { createCircuitImpedance, type CircuitInput, type ThieleSmallDriver } from './circuit.js'
 import { add, c, div, magnitude, sub, type Complex } from './complex.js'
 import { driverMotor } from './driverMotor.js'
 import { certifyImpedanceFit, classifyImpedanceFit, driverFitSweeps, enclosureFitSweeps, evaluateImpedanceFit, impedanceFitRequest,
@@ -44,13 +44,13 @@ export function createDriverImpedance(driver: ThieleSmallDriver, medium: Medium,
 
   let mass = mms
   let stiffness = 1 / cms
-  if (condition.kind === 'added-mass') {
+  if (condition?.kind === 'added-mass') {
     if (!positive(condition.massKg)) throw new RangeError('Added mass must be positive and finite')
     mass += condition.massKg
-  } else if (condition.kind === 'sealed-box') {
+  } else if (condition?.kind === 'sealed-box') {
     if (!positive(condition.volumeM3)) throw new RangeError('Test-box volume must be positive and finite')
     stiffness *= 1 + snapshot.vasM3 / condition.volumeM3
-  }
+  } else if (condition?.kind !== 'free-air') throw new RangeError('Invalid driver measurement condition')
   return (frequency) => {
     if (!positive(frequency)) throw new RangeError('Impedance frequency must be positive and finite')
     const w = 2 * Math.PI * frequency
@@ -62,11 +62,25 @@ export function createDriverImpedance(driver: ThieleSmallDriver, medium: Medium,
   }
 }
 
+function checkSampleCount(samples: readonly ImpedanceSample[]) {
+  if (!Array.isArray(samples) || !samples.length || samples.length > 4096)
+    throw new RangeError('Supply 1 to 4096 impedance samples')
+}
+
+function distinctFrequencies(samples: readonly ImpedanceSample[]) {
+  checkSampleCount(samples)
+  return new Set(samples.map((sample) => sample?.frequency)).size
+}
+
 /** Evaluate the model directly at the measured frequencies. */
 export function impedanceResiduals(samples: readonly ImpedanceSample[], impedanceAt: (frequency: number) => Complex) {
-  if (!samples.length || samples.length > 4096) throw new RangeError('Supply 1 to 4096 impedance samples')
-  return samples.map(({ frequency, impedanceOhms }) => {
+  checkSampleCount(samples)
+  return Array.from(samples, (sample) => {
+    if (sample?.impedanceOhms == null) throw new RangeError('Invalid impedance sample')
+    const { frequency, impedanceOhms } = sample
     const complex = typeof impedanceOhms !== 'number'
+    if (complex && (!Number.isFinite(impedanceOhms.re) || !Number.isFinite(impedanceOhms.im)))
+      throw new RangeError('Invalid complex impedance sample')
     const scale = complex ? magnitude(impedanceOhms) : impedanceOhms
     if (!positive(frequency) || !positive(scale)) throw new RangeError('Invalid impedance sample')
     const predictedOhms = impedanceAt(frequency)
@@ -114,9 +128,7 @@ function dampedStep(columns: number[][], residuals: number[], damping: number): 
 }
 
 function fitSettings(bounds: readonly FitBound[], options: ImpedanceFitOptions) {
-  const maxIterations = options.maxIterations ?? 100
-  const tolerance = options.tolerance ?? 1e-9
-  const stepTolerance = options.normalizedStepTolerance ?? tolerance
+  const { maxIterations = 100, tolerance = 1e-9, normalizedStepTolerance: stepTolerance = tolerance } = options
   if (!Number.isSafeInteger(maxIterations) || maxIterations < 1 || maxIterations > 500 ||
       !positive(tolerance) || tolerance >= 1 || !positive(stepTolerance) || stepTolerance >= 1)
     throw new RangeError('Invalid impedance fit budget or tolerance')
@@ -136,15 +148,19 @@ type FitModel = {
   enclose(values: readonly number[]): ReturnType<typeof evaluateImpedanceFit>
 }
 
+// Normalized coordinates span [0, 1]. Balance first-order truncation and
+// roundoff so the probe bias does not dominate noisy near-stationary fits.
+const probeStep = Math.sqrt(Number.EPSILON)
+
 /** Bounded, local least-squares search with finite-difference trial steps. */
-function searchFit({ bounds, evaluate, settings }: FitModel) {
+function searchFit({ bounds, evaluate, settings }: FitModel, delta = probeStep) {
   const { maxIterations, tolerance, stepTolerance } = settings
   const unpack = (point: number[]) => point.map((x, i) => {
     const { min, max } = bounds[i]!
     return x === 1 ? max : min + x * (max - min)
   })
   const jacobian = (point: number[], residuals: number[]) => point.map((value, i) => {
-    const step = value + 1e-5 <= 1 ? 1e-5 : -1e-5
+    const step = value + delta <= 1 ? delta : -delta
     const probe = point.slice()
     probe[i] = value + step
     return evaluate(unpack(probe)).map((r, j) => (r - residuals[j]!) / step)
@@ -243,13 +259,15 @@ export interface DriverImpedanceFit extends ImpedanceFitOptions {
 
 function driverFitModel(options: DriverImpedanceFit) {
   const { initial, medium, freeAir, perturbed } = options
-  if ([freeAir, perturbed.samples].some((samples) => new Set(samples.map((point) => point.frequency)).size < 4))
+  if (perturbed?.condition?.kind !== 'added-mass' && perturbed?.condition?.kind !== 'sealed-box')
+    throw new RangeError('The second sweep requires an added-mass or sealed-box condition')
+  if ([freeAir, perturbed.samples].some((samples) => distinctFrequencies(samples) < 4))
     throw new RangeError('Each driver sweep requires at least four distinct frequencies')
   const bounds = driverKeys.map((key) => ({
-    initial: initial[key],
     ...(options.bounds?.[key] ?? (key === 'leHenries'
       ? { min: 0, max: Math.max(initial.leHenries * 4, 0.002) }
       : { min: initial[key] / 4, max: initial[key] * 4 })),
+    initial: initial[key],
   }))
   if (bounds.slice(0, -1).some(({ min }) => !positive(min))) throw new RangeError('Driver parameter bounds must be positive')
   const withParameters = (values: readonly number[]): ThieleSmallDriver => ({ ...initial,
@@ -287,16 +305,20 @@ type EnclosureFitRange = FitRange & { parameter: EnclosureFitParameter }
 
 function enclosureFitModel(initial: CircuitInput, samples: readonly ImpedanceSample[],
   parameters: readonly EnclosureFitRange[], options: ImpedanceFitOptions) {
-  const keys = parameters.map(({ parameter }) => parameter)
+  if (!Array.isArray(parameters)) throw new RangeError('Supply an array of enclosure fit parameters')
+  const keys = Array.from(parameters, (range: EnclosureFitRange) => {
+    if (range == null) throw new RangeError('Missing enclosure fit parameter')
+    return range.parameter
+  })
   if (!keys.length || new Set(keys).size !== keys.length || (keys.includes('leakageQuality') && keys.includes('absorptionQuality')) ||
-      new Set(samples.map(({ frequency }) => frequency)).size <= keys.length)
+      distinctFrequencies(samples) <= keys.length)
     throw new RangeError('Select distinct, identifiable enclosure parameters and supply enough frequencies')
   const initialValues: Record<EnclosureFitParameter, number | undefined> = {
     volumeM3: initial.volumeM3, leakageQuality: initial.leakageQuality, absorptionQuality: initial.absorptionQuality,
     portQuality: initial.port?.quality, effectiveLengthM: initial.port?.ductPath ? undefined : initial.port?.effectiveLengthM,
     radiatorMassKg: initial.passiveRadiator?.movingMassKg,
   }
-  const bounds = parameters.map(({ parameter, min, max }) => {
+  const bounds = parameters.map(({ parameter, min, max }: EnclosureFitRange) => {
     const value = initialValues[parameter]
     if (value === undefined || !positive(min)) throw new RangeError('Parameter requires a positive bound and matching enclosure geometry')
     return { min, max, initial: value }
@@ -316,8 +338,7 @@ function enclosureFitModel(initial: CircuitInput, samples: readonly ImpedanceSam
     kind: 'enclosure', request: impedanceFitRequest(initial, samples, parameters, options),
     bounds, settings: fitSettings(bounds, options), keys, withParameters,
     evaluate(values) {
-      const at = createCircuit(withParameters(values))
-      return fitVector(samples, (frequency) => at(frequency).impedanceOhms)
+      return fitVector(samples, createCircuitImpedance(withParameters(values)))
     },
     enclose(values) {
       return evaluateImpedanceFit(enclosureFitSweeps(initial, samples, keys, bounds, values), bounds, values)
@@ -332,8 +353,7 @@ export function fitEnclosureImpedance(initial: CircuitInput, samples: readonly I
   const { values, ...fit } = fitParameters(model.keys, model)
   const { withParameters } = model
   const input = withParameters(values)
-  const at = createCircuit(input)
-  return { ...fit, input, residuals: impedanceResiduals(samples, (frequency) => at(frequency).impedanceOhms) }
+  return { ...fit, input, residuals: impedanceResiduals(samples, createCircuitImpedance(input)) }
 }
 
 function verifyFit(model: FitModel, certificate: Readonly<ImpedanceFitCertificate>): boolean {
@@ -342,10 +362,15 @@ function verifyFit(model: FitModel, certificate: Readonly<ImpedanceFitCertificat
   model.evaluate(model.bounds.map(({ initial }) => initial))
   const diagnostics = model.enclose(certificate.values)
   return replayImpedanceFit(diagnostics, certificate, model.settings.tolerance, () => {
-    const search = searchFit(model)
-    if (search.values.some((value, i) => value !== certificate.values[i]))
-      throw new RangeError('Certificate endpoint differs from the search')
-    return search.stoppedEarly
+    // Version 1 certificates predate the smaller probe. A stopped endpoint
+    // must match an actual search trajectory and its recorded stop reason.
+    for (const delta of [probeStep, 1e-5]) {
+      const search = searchFit(model, delta)
+      if (search.stoppedEarly === (certificate.status === 'stalled') &&
+          search.values.every((value, i) => value === certificate.values[i]))
+        return search.stoppedEarly
+    }
+    throw new RangeError('Certificate endpoint or stop reason differs from the search')
   })
 }
 

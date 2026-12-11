@@ -114,6 +114,8 @@ describe('LR24 filters', () => {
     expect(() => lr24Transfer(20, Infinity, 'lowpass')).toThrow()
     expect(() => composeFilters(20, { highpassHz: -1 })).toThrow()
     expect(() => composeFilters(20, { gainDb: NaN })).toThrow()
+    expect(() => composeFilters(20, { gainDb: 8000 })).toThrow(/numeric range/)
+    expect(composeFilters(Number.MAX_VALUE)).toEqual({ re: 1, im: 0 })
     expect(() => composeFilters(20, { delaySeconds: -1 })).toThrow()
     expect(() => lr24Transfer(20, 10, 'bandpass' as 'lowpass')).toThrow()
   })
@@ -178,6 +180,31 @@ it('returns an accurate near-pole response or an explicit numeric-range error', 
   expect(actual.re).toBeCloseTo(raw.b0 * real / square, 13)
   expect(actual.im).toBeCloseTo(-raw.b0 * imaginary / square, 13)
 
-  const illConditioned = { ...raw, b0: 1, a1: -1 + 2 ** -48 }
-  expect(() => digital.biquadTransfer(1e-11, rate, illConditioned)).toThrow(/numeric range/)
+  expect(() => digital.biquadTransfer(1e-100, 1e-99, raw)).toThrow(/numeric range/)
+})
+
+it('evaluates narrow bass EQ at the center and shares the angle across stages', () => {
+  const peak = { kind: 'peaking' as const, frequencyHz: 20, gainDb: 6, q: 8 }
+  const cut = { ...peak, gainDb: -6 }
+  for (const sampleRateHz of [48_000, 96_000, 192_000]) {
+    const filter = { digital: { sampleRateHz, stages: [peak] } }
+    const sweep = digital.sweepCircuit(circuitFixture, { minHz: 19, maxHz: 21, filter })
+    const center = sweep.points.find((p) => p.frequency === 20)!
+    expect(center.splDb - digital.createCircuit(circuitFixture)(20).splDb).toBeCloseTo(6, 8)
+    const unity = composeFilters(20, { digital: { sampleRateHz, stages: [peak, cut] } })
+    expect(unity.re).toBeCloseTo(1, 8)
+    expect(unity.im).toBeCloseTo(0, 7)
+  }
+})
+
+it('distinguishes stable near-boundary coefficients from exact unit poles before cancellation', () => {
+  // 1 + a2 rounds down to 1.5, but the exact sum is larger.
+  const a2 = 0.5 + Number.EPSILON / 2
+  const flat = { kind: 'biquad' as const, b0: 1, b1: -1.5, b2: a2, a1: -1.5, a2 }
+  expect(digital.biquadTransfer(0, 48_000, flat)).toEqual({ re: 1, im: 0 })
+  expect(() => digital.biquadTransfer(0, 48_000, { ...flat, b2: 0.5, a2: 0.5 })).toThrow(/unit circle/)
+  expect(() => digital.biquadTransfer(0, 48_000, { ...flat, a1: 0.25, a2: -0.75 })).toThrow(/unit circle/)
+  expect(() => composeFilters(2 * Number.MIN_VALUE, {
+    digital: { sampleRateHz: 3 * Number.MIN_VALUE, stages: [] },
+  })).toThrow(/Nyquist/)
 })

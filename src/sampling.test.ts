@@ -122,7 +122,7 @@ describe('adaptive frequency sampling', () => {
     expect(result.diagnostics.evaluations).toBe(5)
   })
 
-  it('finishes intervals with no representable interior frequency', () => {
+  it.each([2, 3])('finishes adjacent intervals even with a budget of %i', (maxPoints) => {
     const result = sampleAdaptive(
       () => 1,
       (value) => [value],
@@ -130,7 +130,7 @@ describe('adaptive frequency sampling', () => {
         minHz: 1,
         maxHz: 1 + Number.EPSILON,
         initialPoints: 2,
-        maxPoints: 3,
+        maxPoints,
       },
     )
     expect(result.samples.map((point) => point.frequency)).toEqual([
@@ -304,6 +304,24 @@ describe('adaptive frequency sampling', () => {
         reservedLandmarksHz: [0.5, 101, 1, 7, 7, 100],
       }),
     ).toEqual(baseline)
+  })
+
+  it('keeps exact reserved boundaries beside existing points and thins only regular seeds', () => {
+    const boundaries = [1 + Number.EPSILON, 7 + 2 * Number.EPSILON * 7, 12, 15]
+    const result = sampleAdaptive(Math.log, (value) => [value], {
+      minHz: 1, maxHz: 100, initialPoints: 8, maxPoints: 9,
+      landmarksHz: [7], reservedLandmarksHz: boundaries,
+    })
+    const frequencies = result.samples.map(({ frequency }) => frequency)
+    expect(frequencies).toHaveLength(9)
+    expect(frequencies).toEqual(expect.arrayContaining([1, 7, 100, ...boundaries]))
+  })
+
+  it('rejects collapsed regular seeds even if landmarks restore the total count', () => {
+    expect(() => sampleAdaptive(Math.log, (value) => [value], {
+      minHz: 100000, maxHz: 100000.00000000042, initialPoints: 4, maxPoints: 5,
+      landmarksHz: [100000.0000000003],
+    })).toThrow(/numerical resolution/)
   })
 
   it.each([

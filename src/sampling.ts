@@ -55,33 +55,31 @@ export function sampleAdaptive<T>(
     landmarks,
   )
 
-  let frequencies = initialFrequencies(
+  const frequencies = initialFrequencies(
     options.minHz,
     options.maxHz,
     initialPoints,
     options.landmarksHz,
   )
-  if (frequencies.length > maxPoints)
+  if (frequencies.size > maxPoints)
     throw new RangeError('Initial grid and landmarks exceed maxPoints')
 
   if (reservedLandmarks.length > 0) {
-    // Validate the caller's original grid above before making room for
-    // required boundaries. Duplicate and out-of-range seeds need no space.
-    for (let count = initialPoints; count >= 2; count -= 1) {
-      frequencies = initialFrequencies(
-        options.minHz,
-        options.maxHz,
-        count,
-        landmarks,
-      )
-      if (frequencies.length <= maxPoints) break
-    }
-    if (frequencies.length > maxPoints)
+    // Required boundaries are exact, even beside a nearby seed. Make room
+    // by thinning only regular interior points, without rebuilding the grid.
+    const required = new Set([options.minHz, options.maxHz, ...landmarks])
+    const removable = [...frequencies].filter((hz) => !required.has(hz))
+    for (const hz of reservedLandmarks)
+      if (hz >= options.minHz && hz <= options.maxHz) frequencies.add(hz)
+    const excess = frequencies.size - maxPoints
+    if (excess > removable.length)
       throw new RangeError('Initial grid and landmarks exceed maxPoints')
+    for (let i = 0; i < excess; i++)
+      frequencies.delete(removable[Math.floor((i + 0.5) * removable.length / excess)]!)
   }
 
   let metricCount: number | undefined
-  const evaluated = new Map<number, Evaluated<T>>()
+  const evaluated: Evaluated<T>[] = []
   const evaluateAt = (frequency: number): Evaluated<T> => {
     const value = evaluate(frequency)
     const measured = [...metrics(value)]
@@ -93,19 +91,18 @@ export function sampleAdaptive<T>(
       throw new RangeError('Sampling metrics must be finite')
     metricCount = measured.length
     const point = { frequency, value, metrics: measured }
-    evaluated.set(frequency, point)
+    evaluated.push(point)
     return point
   }
 
-  const initial = frequencies.map(evaluateAt)
+  const initial = [...frequencies].sort((a, b) => a - b).map(evaluateAt)
   const pending: Interval<T>[] = []
   for (let index = 1; index < initial.length; index += 1)
     pending.push({ left: initial[index - 1]!, right: initial[index]! })
 
-  let cursor = 0
+  let unresolvedIntervals = 0
   let maxAcceptedError = 0
-  while (cursor < pending.length && evaluated.size < maxPoints) {
-    const interval = pending[cursor++]!
+  for (const interval of pending) {
     const midpoint = geometricMidpoint(
       interval.left.frequency,
       interval.right.frequency,
@@ -116,6 +113,10 @@ export function sampleAdaptive<T>(
     )
       // No representable interior frequency remains to probe.
       continue
+    if (evaluated.length >= maxPoints) {
+      unresolvedIntervals++
+      continue
+    }
     const middle = evaluateAt(midpoint)
     const error = interpolationError(interval.left, middle, interval.right)
     if (error > relativeTolerance) {
@@ -124,14 +125,13 @@ export function sampleAdaptive<T>(
     } else maxAcceptedError = Math.max(maxAcceptedError, error)
   }
 
-  const unresolvedIntervals = pending.length - cursor
   return {
-    samples: [...evaluated.values()]
+    samples: evaluated
       .sort((a, b) => a.frequency - b.frequency)
       .map(({ frequency, value }) => ({ frequency, value })),
     diagnostics: {
       converged: unresolvedIntervals === 0,
-      evaluations: evaluated.size,
+      evaluations: evaluated.length,
       maxPoints,
       relativeTolerance,
       unresolvedIntervals,
@@ -174,18 +174,28 @@ function validateOptions(
     throw new RangeError('Landmark frequencies must be finite')
 }
 
+/** Both samplers require distinct, ordered seeds inside the requested band. */
+export function logFrequencies(minHz: number, maxHz: number, count: number): number[] {
+  const logMin = Math.log(minHz)
+  const logSpan = Math.log(maxHz) - logMin
+  const frequencies: number[] = [minHz]
+  for (let index = 1; index < count - 1; index += 1) {
+    const hz = Math.exp(logMin + (index / (count - 1)) * logSpan)
+    if (hz <= frequencies[index - 1]! || hz >= maxHz)
+      throw new RangeError('Frequency range exceeds supported numerical resolution')
+    frequencies.push(hz)
+  }
+  frequencies.push(maxHz)
+  return frequencies
+}
+
 function initialFrequencies(
   minHz: number,
   maxHz: number,
   count: number,
   landmarks: readonly number[],
-): number[] {
-  const logMin = Math.log(minHz)
-  const logSpan = Math.log(maxHz) - logMin
-  const frequencies: number[] = [minHz]
-  for (let index = 1; index < count - 1; index += 1)
-    frequencies.push(Math.exp(logMin + (index / (count - 1)) * logSpan))
-  frequencies.push(maxHz)
+): Set<number> {
+  const frequencies = logFrequencies(minHz, maxHz, count)
   for (const landmark of landmarks) {
     if (landmark < minHz || landmark > maxHz) continue
     const nearIndex = frequencies.findIndex(
@@ -197,16 +207,7 @@ function initialFrequencies(
       frequencies[nearIndex] = landmark
     else if (nearIndex < 0) frequencies.push(landmark)
   }
-  const result = [...new Set(frequencies)].sort((a, b) => a - b)
-  if (
-    result.length < count ||
-    result[0] !== minHz ||
-    result.at(-1) !== maxHz
-  )
-    throw new RangeError(
-      'Frequency range exceeds supported numerical resolution',
-    )
-  return result
+  return new Set(frequencies)
 }
 
 function geometricMidpoint(left: number, right: number): number {

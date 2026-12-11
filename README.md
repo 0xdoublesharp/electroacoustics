@@ -24,6 +24,8 @@ The package ships ESM and TypeScript declarations for Node.js 22 or later and mo
 
 ## Size and simulate an enclosure
 
+The TypeScript examples build on one another. Run them in order in the same module.
+
 ```ts
 import {
   massControlledSplDb,
@@ -57,8 +59,12 @@ const vented: CircuitInput = {
   },
 }
 
-const grid = { minHz: 12, maxHz: 130, relativeTolerance: 0.005, maxPoints: 768 }
+const grid = {
+  minHz: 12, maxHz: 130, relativeTolerance: 0.005, maxPoints: 768,
+  reservedLandmarksHz: [30, 120], // Include both edges of the summary band.
+}
 const sweep = sweepCircuit(vented, grid)
+if (!sweep.sampling.converged) console.warn(sweep.sampling.unresolvedIntervals, 'intervals still need sampling')
 const summary = summarizeResponse(sweep.points, {
   band: { minHz: 30, maxHz: 120 },
   reference: { kind: 'explicit', splDb: massControlledSplDb(vented) },
@@ -66,7 +72,7 @@ const summary = summarizeResponse(sweep.points, {
 console.log(summary.f3Hz, summary.f6Hz, summary.f10Hz, summary.minimumImpedance)
 ```
 
-`createCircuit(input)(40)` evaluates a single frequency. `sweepCircuit` uses adaptive sampling and returns complex pressure and impedance, SPL, cone excursion, port speed, current, and power. Response summaries include ripple, group delay, minimum impedance with its frequency, and low-side cutoffs relative to an explicit level or the selected band's peak.
+`createCircuit(input)(40)` evaluates a single frequency. `sweepCircuit` uses adaptive sampling and returns complex pressure and impedance, SPL, cone excursion, port speed, current, and power. If the sweep runs out of points, increase `maxPoints` or narrow the range. The summary uses samples inside the selected band for ripple, group delay, minimum impedance, and the optional peak reference. It searches the full sweep for low-side cutoffs, so start the sweep below the expected rolloff.
 
 The sealed sizing calculation uses ideal acoustic compliance volume. Apply cabinet displacement and any fill model before passing the volume to the circuit. A lumped vent length is effective length, including end corrections. For a distributed vent, use `port.ductPath` with straight, conical, or exponential sections. The duct API calculates tuning, impedance, equivalent inertance length, and the maximum particle speed per unit inlet volume flow. Use `ductVolumeForTuning` for a fixed duct or `solveDuctLengthForTuning` with caller-supplied path and cavity volume functions to size a duct along a buildable interval.
 
@@ -137,7 +143,7 @@ For normalized binary64 coefficients, each `biquadTransfer` component is within 
 ## Tune a passive radiator
 
 ```ts
-import { passiveRadiatorMassForTuning, sweepCircuit } from '@0xdoublesharp/electroacoustics'
+import { passiveRadiatorMassForTuning } from '@0xdoublesharp/electroacoustics'
 
 const radiator = {
   movingMassKg: 0.09, complianceMPerN: 0.001,
@@ -177,7 +183,7 @@ const fit = fitDriverImpedance({
   initial: { ...driver, fsHz: 28, vasM3: 0.10, qms: 6.5 },
   medium, freeAir, perturbed: { condition, samples },
 })
-console.log(fit.driver, fit.rmsRelativeError, fit.converged)
+console.log(fit.status, fit.driver, fit.rmsRelativeError, fit.activeBounds)
 ```
 
 ![Free-air and added-mass impedance sweeps with synthetic measurement noise, initial and fitted model curves, and the fit residual at each measured frequency.](assets/example-impedance-fit.png)

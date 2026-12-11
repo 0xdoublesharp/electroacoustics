@@ -36,12 +36,17 @@ export function responseGroupDelayMs(points: readonly Pick<ResponsePoint, 'frequ
     if (right === null || left === null) return null
     const delta = right - left
     const width = points[index + 1]!.frequency - points[index]!.frequency
-    return { width, value: -1000 * Math.atan2(Math.sin(delta), Math.cos(delta)) / (2 * Math.PI) / width }
+    const value = -1000 * Math.atan2(Math.sin(delta), Math.cos(delta)) / (2 * Math.PI) / width
+    if (!Number.isFinite(value)) throw new RangeError('Group delay exceeds the supported numeric range')
+    return { width, value }
   })
   return phase.map((_, index) => {
     const left = slopes[index - 1]
     const right = slopes[index]
-    if (left && right) return (left.value * right.width + right.value * left.width) / (left.width + right.width)
+    if (left && right) {
+      const span = points[index + 1]!.frequency - points[index - 1]!.frequency
+      return left.value * (right.width / span) + right.value * (left.width / span)
+    }
     return left?.value ?? right?.value ?? null
   })
 }
@@ -71,8 +76,12 @@ export function summarizeResponse(points: readonly ResponsePoint[], options: Res
     if (delay !== null) maxGroupDelayMs = Math.max(maxGroupDelayMs ?? -Infinity, delay)
   }
   if (!minimumImpedance) throw new RangeError('Response band contains no samples')
+  if (options.reference?.kind !== 'explicit' && options.reference?.kind !== 'band-peak')
+    throw new RangeError('Invalid response reference')
   const referenceSplDb = options.reference.kind === 'explicit' ? options.reference.splDb : maxSplDb
   if (!Number.isFinite(referenceSplDb)) throw new RangeError('Invalid response reference')
+  const rippleDb = maxSplDb - minSplDb
+  if (!Number.isFinite(rippleDb)) throw new RangeError('Response ripple exceeds the supported numeric range')
 
   function cutoff(dropDb: number): number | null {
     const level = referenceSplDb - dropDb
@@ -80,7 +89,10 @@ export function summarizeResponse(points: readonly ResponsePoint[], options: Res
       const left = points[i - 1]!
       const right = points[i]!
       if (left.splDb < level && right.splDb >= level) {
-        const t = (level - left.splDb) / (right.splDb - left.splDb)
+        const span = right.splDb - left.splDb
+        const t = Number.isFinite(span)
+          ? (level - left.splDb) / span
+          : (level / 2 - left.splDb / 2) / (right.splDb / 2 - left.splDb / 2)
         return left.frequency + t * (right.frequency - left.frequency)
       }
     }
@@ -90,6 +102,6 @@ export function summarizeResponse(points: readonly ResponsePoint[], options: Res
   return {
     band: { minHz, maxHz }, referenceKind: options.reference.kind, referenceSplDb,
     f3Hz: cutoff(3), f6Hz: cutoff(6), f10Hz: cutoff(10),
-    minSplDb, maxSplDb, rippleDb: maxSplDb - minSplDb, minimumImpedance, maxGroupDelayMs,
+    minSplDb, maxSplDb, rippleDb, minimumImpedance, maxGroupDelayMs,
   }
 }

@@ -41,6 +41,30 @@ it('keeps exact pressure nulls out of group delay and validates sample and band 
   expect(() => api.summarizeResponse([], options)).toThrow(/Invalid response band/)
   expect(() => api.summarizeResponse(points, { ...options, band: { minHz: 21, maxHz: 22 } })).toThrow(/no samples/)
   expect(() => api.summarizeResponse(points, { reference: { kind: 'explicit', splDb: NaN } })).toThrow(/reference/)
+  expect(() => api.summarizeResponse(points, { reference: { kind: 'explcit' as 'explicit', splDb: 90 } })).toThrow(/reference/)
+  expect(() => api.summarizeResponse(points, { reference: undefined! })).toThrow(/reference/)
   expect(() => api.responseGroupDelayMs([points[0]!, points[0]!])).toThrow(/increasing/)
   expect(() => api.summarizeResponse([{ ...points[0]!, splDb: NaN }], options)).toThrow(/sample/)
+})
+
+it('weights slopes without overflowing and rejects unrepresentable group delays', () => {
+  const points = [
+    { frequency: 1, pressurePa: api.c(1) },
+    { frequency: 2, pressurePa: api.c(0, -1) },
+    { frequency: 1e308, pressurePa: api.c(0, -1) },
+  ]
+  // A quarter turn in one Hz gives 250 ms. The far interval has negligible weight.
+  expect(api.responseGroupDelayMs(points)[1]).toBeCloseTo(250, 10)
+  expect(() => api.responseGroupDelayMs(points.map((p, i) => ({
+    ...p, frequency: (i + 1) * Number.MIN_VALUE,
+  })))).toThrow(/numeric range/)
+})
+
+it('handles a large out-of-band crossing and rejects nonfinite in-band ripple', () => {
+  const points = [-1e308, 1e308, 3].map((splDb, i) => ({
+    frequency: i + 1, splDb, pressurePa: api.c(1), impedanceOhms: api.c(1),
+  }))
+  const reference = { kind: 'band-peak' as const }
+  expect(api.summarizeResponse(points, { reference, band: { minHz: 3, maxHz: 3 } }).f3Hz).toBe(1.5)
+  expect(() => api.summarizeResponse(points, { reference })).toThrow(/ripple/)
 })

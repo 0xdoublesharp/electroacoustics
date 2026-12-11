@@ -102,6 +102,26 @@ it('bounds the narrow EQ peak that makes a sampled drive limit 36% too high', ()
 })
 
 const band = { minHz: 15, maxHz: 300 }
+
+it('certifies a flat EQ bank without subdivision while retaining the original request', () => {
+  const stages = Array.from({ length: 4 }, (_, i) =>
+    ({ kind: 'peaking' as const, frequencyHz: 30 * 1.3 ** i, q: 2, gainDb: 0 }))
+  const digital = { sampleRateHz: 48_000, stages }
+  const request = { ...band, maxAmplifierVoltageRms: 20, maxSplits: 0, filter: { digital } }
+  const result = api.analyzeBandOutputLimit(circuitFixture, request)
+  expect(result).toMatchObject({ status: 'resolved', splits: 0 })
+  expect(result.safeInputVoltageRms).toBeCloseTo(20, 12)
+  expect(api.verifyBandOutputCertificate(circuitFixture, request, result.certificate!)).toBe(true)
+  expect(api.verifyBandOutputCertificate(circuitFixture, { ...request, filter: {} }, result.certificate!)).toBe(false)
+  expect(() => api.analyzeBandOutputLimit(circuitFixture, { ...request,
+    filter: { digital: { stages: [] } as unknown as api.DigitalFilterChain },
+  })).toThrow(/sample rate/)
+  const unstable = { kind: 'biquad' as const, b0: 1, b1: 1, b2: 0, a1: 1, a2: 0 }
+  expect(() => api.analyzeBandOutputLimit(circuitFixture, { ...request,
+    filter: { digital: { ...digital, stages: [unstable] } },
+  })).toThrow(/unit circle/)
+})
+
 const sealed = { ...circuitFixture, driver: { ...circuitFixture.driver, leHenries: 0.0012 } }
 const vented = { ...sealed, leakageQuality: 17, absorptionQuality: 12,
   quantity: 4, seriesDrivers: 2, port: { areaM2: 0.012, effectiveLengthM: 0.34, quality: 8 } }

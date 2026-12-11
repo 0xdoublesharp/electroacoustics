@@ -3,6 +3,20 @@
 All notable changes to `@0xdoublesharp/electroacoustics` are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- Narrow bass EQ can now be evaluated at its center at high sample rates. Stable, exactly flat biquads cancel before band subdivision and certificate replay.
+- Duct speed and Mach calculations account for standing-wave peaks near section ends.
+- Adaptive sampling keeps exact reserved frequencies and skips intervals with no representable midpoint. Sensitivity rejects collapsed frequency grids.
+- Impedance fitting uses a smaller normalized probe step for noisy data and rejects malformed measurements and invalid perturbations. Verification also supports the original search step for version 1 certificates.
+- Response summaries reject unknown references. Group delay, ripple, and operating ratios report numeric range errors for unrepresentable results.
+
+### Performance
+
+- Reduced integer sizes in exact complex division, shared filter angles and duct transfers, and removed radiation and airspeed calculations from enclosure impedance fitting.
+
 ## [0.2.0] - 2026-11-23
 
 ### Added
