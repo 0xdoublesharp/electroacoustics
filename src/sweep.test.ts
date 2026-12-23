@@ -84,4 +84,19 @@ describe('circuit sweeps', () => {
       12,
     )
   })
+
+  it('matches pre-designed biquads when sweeping parametric EQ while retaining EQ landmarks', () => {
+    const eq = { kind: 'peaking' as const, frequencyHz: 47, gainDb: 5, q: 4 }
+    const biquad = api.designBiquad(eq, 48000)
+    const parametric = api.sweepCircuit(circuitFixture, {
+      minHz: 20, maxHz: 100,
+      filter: { digital: { sampleRateHz: 48000, stages: [eq] } },
+    })
+    const designed = api.sweepCircuit(circuitFixture, {
+      minHz: 20, maxHz: 100, landmarksHz: [47],
+      filter: { digital: { sampleRateHz: 48000, stages: [biquad] } },
+    })
+    expect(parametric.points.some((p) => p.frequency === 47)).toBe(true)
+    expect(parametric.points).toEqual(designed.points)
+  })
 })

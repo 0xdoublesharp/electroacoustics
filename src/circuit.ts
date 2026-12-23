@@ -3,6 +3,7 @@ import {
   add,
   c,
   div,
+  isFinitePhasor,
   magnitude,
   mul,
   reciprocal,
@@ -16,6 +17,8 @@ import {
 } from './ductAcoustics.js'
 import { passiveRadiatorTuningHz, radiatorParameters, type PassiveRadiator } from './passiveRadiator.js'
 import { driverMotor } from './driverMotor.js'
+import { snapshotCircuit, snapshotDriver } from './snapshot.js'
+import { validCoil, voiceCoilImpedance } from './voiceCoil.js'
 
 export interface ThieleSmallDriver {
   fsHz: number
@@ -25,6 +28,13 @@ export interface ThieleSmallDriver {
   reOhms: number
   leHenries: number
   sdM2: number
+  /** Optional lossy coil branch in series with leHenries. The elements present
+   * are in parallel: an inductance, a resistance, and a semi-inductance with
+   * impedance K√(jω), where K is in Ω·s^½.
+   */
+  l2Henries?: number
+  r2Ohms?: number
+  k2SemiHenries?: number
 }
 export interface CircuitInput {
   driver: ThieleSmallDriver
@@ -93,43 +103,17 @@ export function createCircuitImpedance(source: CircuitInput): (frequencyHz: numb
   return (frequency) => electrical(frequency).impedance
 }
 
-function prepareCircuit(source: CircuitInput) {
-  const input: CircuitInput = {
-    ...source,
-    driver: { ...source.driver },
-    medium: { ...source.medium },
-    ...(source.port
-      ? {
-          port: {
-            ...source.port,
-            ...(source.port.ductPath
-              ? {
-                  ductPath: {
-                    ...source.port.ductPath,
-                    sections: source.port.ductPath.sections.map((section) => ({
-                      ...section,
-                    })),
-                    ...(source.port.ductPath.junctionInertanceLengthsMeters
-                      ? {
-                          junctionInertanceLengthsMeters: [
-                            ...source.port.ductPath
-                              .junctionInertanceLengthsMeters,
-                          ],
-                        }
-                      : {}),
-                  },
-                }
-              : {}),
-          },
-        }
-      : {}),
-  }
-  const { driver, volumeM3, voltageRms, medium } = input
-  const quantity = input.quantity ?? 1
-  const series = input.seriesDrivers ?? 1
+/** Validate driver, medium, drive, wiring, and radiation parameters shared with massControlledSplDb. */
+export function validateCircuitCore(source: CircuitInput) {
+  const driver = snapshotDriver(source.driver)
+  const { densityKgM3, soundSpeedMps } = Object(source.medium) as CircuitInput['medium']
+  const medium = { densityKgM3, soundSpeedMps }
+  const voltageRms = source.voltageRms
+  const quantity = source.quantity ?? 1
+  const series = source.seriesDrivers ?? 1
   const parallel = quantity / series
-  const distance = input.distanceM ?? 1
-  const solidAngle = input.radiationSolidAngle ?? 2 * Math.PI
+  const distance = source.distanceM ?? 1
+  const solidAngle = source.radiationSolidAngle ?? 2 * Math.PI
   if (
     ![
       driver.fsHz,
@@ -138,29 +122,42 @@ function prepareCircuit(source: CircuitInput) {
       driver.qms,
       driver.reOhms,
       driver.sdM2,
-      volumeM3,
       voltageRms,
       medium.densityKgM3,
       medium.soundSpeedMps,
       distance,
       solidAngle,
     ].every(positive) ||
-    !Number.isFinite(driver.leHenries) ||
-    driver.leHenries < 0 ||
+    !validCoil(driver) ||
     !Number.isSafeInteger(quantity) ||
     quantity < 1 ||
     !Number.isSafeInteger(series) ||
     series < 1 ||
-    !Number.isInteger(parallel) ||
+    !Number.isInteger(parallel)
+  ) {
+    throw new RangeError(
+      'Circuit requires finite positive SI parameters, nonnegative series inductance, valid wiring and positive loss Q (or Infinity)',
+    )
+  }
+  return { driver, medium, voltageRms, quantity, series, parallel, distance, solidAngle }
+}
+
+function prepareCircuit(source: CircuitInput) {
+  const input = snapshotCircuit(source)
+  const { driver, medium, voltageRms, quantity, series, parallel, distance, solidAngle } =
+    validateCircuitCore(input)
+  const { volumeM3 } = input
+  if (
+    !positive(volumeM3) ||
     !quality(input.leakageQuality) ||
     !quality(input.absorptionQuality)
   ) {
     throw new RangeError(
-      'Circuit requires finite positive SI parameters, nonnegative inductance, valid wiring and positive loss Q (or Infinity)',
+      'Circuit requires finite positive SI parameters, nonnegative series inductance, valid wiring and positive loss Q (or Infinity)',
     )
   }
   const port = input.port
-  const radiator = input.passiveRadiator ? { ...input.passiveRadiator } : undefined
+  const radiator = input.passiveRadiator
   if (port && radiator) throw new RangeError('Choose a vent or passive radiators')
   const radiatorModel = radiator ? radiatorParameters(radiator) : undefined
   if (
@@ -202,6 +199,7 @@ function prepareCircuit(source: CircuitInput) {
     throw new RangeError('Circuit parameters exceed finite numerical support')
 
   const drive = (voltageRms * bl) / series
+  const coilImpedance = voiceCoilImpedance(driver)
   function electrical(frequency: number) {
     if (!positive(frequency))
       throw new RangeError('Frequency must be finite and positive')
@@ -230,7 +228,7 @@ function prepareCircuit(source: CircuitInput) {
       mul(c(rms, omega * mms - 1 / (omega * cms)), yTotal),
       mul(c(quantity * driver.sdM2 ** 2), radiatorImpedance),
     )
-    const zElectrical = c(driver.reOhms, omega * driver.leHenries)
+    const zElectrical = coilImpedance(omega)
     const denominator = add(
       mul(zElectrical, mechanicalNumerator),
       mul(c(blSquared), yTotal),
@@ -290,13 +288,9 @@ function prepareCircuit(source: CircuitInput) {
         (magnitude(current) / parallel) ** 2 * driver.reOhms * quantity,
     }
     if (
+      ![impedance, current, coneFlow, mouthFlow, radiatorFlow, pressure].every(isFinitePhasor) ||
       ![
-        ...Object.values(impedance),
-        ...Object.values(current),
-        ...Object.values(coneFlow),
-        ...Object.values(mouthFlow),
-        ...Object.values(radiatorFlow), radiatorTravel,
-        ...Object.values(pressure),
+        radiatorTravel,
         result.splDb,
         result.coneExcursionPeakM,
         portVelocity,

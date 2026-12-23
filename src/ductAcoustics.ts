@@ -51,22 +51,24 @@ function sectionMatrix(
   omega: number,
   k: number,
   density: number,
+  length = s.lengthMeters,
+  inletArea = s.inletAreaSquareMeters,
 ) {
-  const ratio = Math.sqrt(s.outletAreaSquareMeters / s.inletAreaSquareMeters)
+  const ratio = Math.sqrt(s.outletAreaSquareMeters / inletArea)
   const g0 =
     s.profile === 'exponential'
-      ? Math.log(ratio) / s.lengthMeters
-      : (ratio - 1) / s.lengthMeters
+      ? Math.log(ratio) / length
+      : (ratio - 1) / length
   const g1 = s.profile === 'exponential' ? g0 : g0 / ratio
   const q2 = k * k - (s.profile === 'exponential' ? g0 * g0 : 0)
   const q = Math.sqrt(Math.abs(q2))
-  const phase = q * s.lengthMeters
+  const phase = q * length
   const cosine = q2 >= 0 ? Math.cos(phase) : Math.cosh(phase)
   const sineOverQ =
     q === 0
-      ? s.lengthMeters
+      ? length
       : (q2 >= 0 ? Math.sin(phase) : Math.sinh(phase)) / q
-  const area = Math.sqrt(s.inletAreaSquareMeters * s.outletAreaSquareMeters)
+  const area = Math.sqrt(inletArea * s.outletAreaSquareMeters)
   const sa = ratio * (cosine - g1 * sineOverQ)
   const sb = ((omega * density) / area) * sineOverQ
   const sc =
@@ -104,18 +106,13 @@ function terms(
     c = 0,
     d = 1
   for (const s of path.sections) {
-    const {
-      a: sa,
-      b: sb,
-      c: sc,
-      d: sd,
-    } = sectionMatrix(s, omega, k, sectionDensity)
-    ;[a, b, c, d] = [
-      a * sa - b * sc,
-      a * sb + b * sd,
-      c * sa + d * sc,
-      d * sd - c * sb,
-    ]
+    const m = sectionMatrix(s, omega, k, sectionDensity)
+    const previousA = a
+    const previousC = c
+    a = a * m.a - b * m.c
+    b = previousA * m.b + b * m.d
+    c = c * m.a + d * m.c
+    d = d * m.d - previousC * m.b
   }
   const outletX =
     (omega * density * path.outletCorrectionMeters) /
@@ -317,10 +314,7 @@ export function peakVelocityForTransfer(
       const probe = (fraction: number) => {
         const area = section.profile === 'exponential'
           ? inlet * Math.exp(logRatio * fraction) : (start + change * fraction) ** 2
-        const t = sectionMatrix(
-          { ...section, lengthMeters: length * (1 - fraction), inletAreaSquareMeters: area },
-          omega, k, sectionDensity,
-        )
+        const t = sectionMatrix(section, omega, k, sectionDensity, length * (1 - fraction), area)
         const localFlow = t.d * flow - t.c * pressure
         peak = Math.max(peak, Math.abs(localFlow) / area)
         return slope(area, t.a * pressure + t.b * flow, localFlow)

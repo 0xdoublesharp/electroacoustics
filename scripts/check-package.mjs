@@ -12,8 +12,8 @@ assert.ok(npmCli, 'Run this through npm run check:pack.')
 
 const modules = [
   'alignment', 'bandCircuit', 'bandFilter', 'bandOutputLimit', 'binary64', 'biquadArithmetic', 'circuit', 'complex', 'driverMotor',
-  'ductAcoustics', 'ductBounds', 'dyadicInterval', 'filters', 'impedance', 'impedanceCert', 'index', 'interval', 'operating', 'passiveRadiator', 'pressure', 'response', 'sampling',
-  'sensitivity', 'sweep',
+  'ductAcoustics', 'ductBounds', 'dyadicInterval', 'filters', 'flatAlignment', 'impedance', 'impedanceCert', 'index', 'interval', 'minimumImpedance', 'operating',
+  'passiveRadiator', 'pressure', 'refine', 'refinedResponse', 'response', 'sampling', 'sensitivity', 'snapshot', 'studentQuantile', 'sweep', 'voiceCoil',
 ]
 const allowedFiles = [
   'LICENSE', 'README.md', 'package.json',
@@ -41,13 +41,14 @@ try {
 
   writeFileSync(join(consumer, 'consumer.mts'), `
     import {
-      analyzeBandOutputLimit, analyzeOutputLimit, boundDuctPathPeakVelocityRatio, boundDuctPathTuning,
-      c, createCircuit, createDriverImpedance, div, ductPathTuning, ductVolumeForTuning, fitDriverImpedance,
-      fitEnclosureImpedance, operatingSourceFromCircuit, sealedVolumeForQtc, solveDuctLengthForTuning,
-      summarizeResponse, sweepCircuit, ventLengthForTuning, verifyBandOutputCertificate,
-      verifyDriverImpedanceFitCertificate, verifyDuctPeakVelocityCertificate, verifyDuctTuningCertificate,
-      verifyEnclosureImpedanceFitCertificate, type BandOutputLimitOptions, type CircuitInput, type CircuitPoint,
-      type DriverImpedanceFit, type DuctPath, type EnclosureFitParameter,
+      analyzeBandOutputLimit, analyzeOutputLimit, boundMinimumImpedance, boundDuctPathPeakVelocityRatio, boundDuctPathTuning,
+      c, createCircuit, createDriverImpedance, createFilteredCircuit, div, ductPathTuning, ductVolumeForTuning, fitDriverImpedance,
+      fitEnclosureImpedance, groupDelayMsAt, operatingSourceFromCircuit, passiveRadiatorFlatAlignment, refineResponseSummary,
+      sealedVolumeForQtc, solveDuctLengthForTuning, summarizeResponse, sweepCircuit, ventedFlatAlignment, ventLengthForTuning,
+      verifyBandOutputCertificate, verifyDriverImpedanceFitCertificate, verifyMinimumImpedanceCertificate,
+      verifyDuctPeakVelocityCertificate, verifyDuctTuningCertificate, verifyEnclosureImpedanceFitCertificate,
+      type BandOutputLimitOptions, type CircuitInput, type CircuitPoint, type DriverImpedanceFit, type DuctPath,
+      type EnclosureFitParameter, type PassiveRadiator,
     } from '${pack.name}'
 
     function check(condition: unknown, message: string): asserts condition {
@@ -79,9 +80,25 @@ try {
     const qts = 1 / (1 / driver.qes + 1 / driver.qms)
     const box = sealedVolumeForQtc({ fsHz: driver.fsHz, vasM3: driver.vasM3, qts }, 0.707)
     check(Math.abs(box.qtc - 0.707) < 1e-10, 'Incorrect sealed alignment')
+    const flatVented = ventedFlatAlignment({ fsHz: driver.fsHz, vasM3: driver.vasM3, qts }, { leakageQuality: 7 })
+    check(flatVented.volumeM3 > 0 && flatVented.tuningHz > 0 && flatVented.f3Hz > 0 && flatVented.peakDb >= 0,
+      'Incorrect vented flat alignment')
+    const prFixture: PassiveRadiator = { movingMassKg: 0.09, complianceMPerN: 0.001, mechanicalResistanceNsPerM: 1.2, sdM2: 0.04, quantity: 2 }
+    const flatPr = passiveRadiatorFlatAlignment({ fsHz: driver.fsHz, vasM3: driver.vasM3, qts }, prFixture, medium, { leakageQuality: 7 })
+    check(flatPr.volumeM3 > 0 && flatPr.movingMassKg > 0 && flatPr.tuningHz > 0 && flatPr.f3Hz > 0,
+      'Incorrect passive radiator flat alignment')
     const areaM2 = 0.012
     const port = { areaM2, effectiveLengthM: ventLengthForTuning(areaM2, input.volumeM3, 35, speed), quality: 7 }
     const vented = { ...input, port }
+    const sweepFilter = { highpassHz: 18, digital: { sampleRateHz: 48000, stages: [{ kind: 'peaking' as const, frequencyHz: 50, gainDb: 3, q: 2 }] } }
+    const filteredAt = createFilteredCircuit(vented, sweepFilter)
+    const filteredSweep = sweepCircuit(vented, { minHz: 14, maxHz: 120, filter: sweepFilter }).points
+    check(Math.abs(filteredAt(50).splDb - filteredSweep.find((p) => p.frequency === 50)!.splDb) < 1e-12,
+      'Filtered circuit disagreed with sweepCircuit')
+    const refined = refineResponseSummary(filteredAt, filteredSweep, { band: { minHz: 25, maxHz: 100 }, reference: { kind: 'band-peak' } })
+    const gd50 = groupDelayMsAt(filteredAt, 50)
+    check(refined.maxGroupDelayMs !== null && refined.maxGroupDelayHz !== null && gd50 !== null && gd50 > 0,
+      'Incorrect refined response or group delay')
     const points = sweepCircuit(vented, { minHz: 14, maxHz: 120 }).points
     const summary = summarizeResponse(points, { reference: { kind: 'band-peak' } })
     check(summary.minimumImpedance.value > 0, 'Expected positive minimum impedance')
@@ -196,6 +213,28 @@ try {
     check(!verifyDriverImpedanceFitCertificate(driverRequest, { ...driverCertificate, sensitivityRank: 0 }),
       'Accepted a forged driver fit rank')
 
+    const lossyDriver = { ...driver, leHenries: 0.0002, l2Henries: 0.0011, r2Ohms: 9, k2SemiHenries: 0.09 }
+    const coilFrequencies = [15, 30, 100, 1500]
+    const coilRequest: DriverImpedanceFit = {
+      initial: { ...lossyDriver, fsHz: 26, k2SemiHenries: 0.1 }, medium, tolerance: 1e-8,
+      freeAir: sweep(createDriverImpedance(lossyDriver, medium), coilFrequencies),
+      perturbed: { condition, samples: sweep(createDriverImpedance(lossyDriver, medium, condition), coilFrequencies) },
+      bounds: { k2SemiHenries: { min: 0.02, max: 0.4 } },
+    }
+    const coilFit = fitDriverImpedance(coilRequest)
+    check(coilFit.status === 'residual-target' && coilFit.certificate?.sensitivityRank === 7 &&
+      coilFit.uncertainty?.degreesOfFreedom === 9, 'Expected a full-rank fit of the coil semi-inductance')
+    const coilCertificate = jsonRoundTrip(coilFit.certificate)
+    check(verifyDriverImpedanceFitCertificate(coilRequest, coilCertificate), 'Coil fit certificate rejected')
+    const impedanceRequest = { minHz: 25, maxHz: 200, relativeTolerance: 0.03 }
+    const lossyVented = { ...vented, driver: lossyDriver }
+    const minimum = boundMinimumImpedance(lossyVented, impedanceRequest)
+    check(minimum.status === 'resolved' && minimum.certificate && minimum.upperOhms! <= 1.03 * minimum.lowerOhms!,
+      'Expected a certified minimum impedance')
+    const impedanceCertificate = jsonRoundTrip(minimum.certificate)
+    check(verifyMinimumImpedanceCertificate(lossyVented, impedanceRequest, impedanceCertificate),
+      'Minimum impedance certificate rejected')
+
     const enclosure: CircuitInput = { ...input, driver: fitDriver, leakageQuality: 7 }
     const enclosureAt = (circuit: CircuitInput) => {
       const at = createCircuit(circuit)
@@ -227,6 +266,7 @@ try {
 
     console.log(JSON.stringify({
       'band-eq': eqCertificate, 'band-straight-duct': straightCertificate, 'band-tapered-duct': taperedCertificate,
+      'band-impedance': impedanceCertificate, 'fit-coil': coilCertificate,
       'duct-tuning': tuningCertificate, 'duct-peak-velocity': velocityCertificate, 'fit-driver': driverCertificate,
       'fit-enclosure': enclosureCertificate, 'fit-poorly-identified': weakCertificate,
     }))

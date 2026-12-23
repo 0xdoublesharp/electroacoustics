@@ -164,6 +164,23 @@ it.each(['conical', 'exponential'] as const)('encloses the first physical tuning
   expect((result.upper - result.lower) / result.lower).toBeLessThanOrEqual(1e-5)
 })
 
+it('bounds the tuning of short, steep exponential flares at the default tolerance', () => {
+  for (const [lengthMeters, taper] of [[0.001, 15], [0.001, 40], [0.003, 40], [0.01, 38]] as const) {
+    const throat = 0.004
+    const p: DuctPath = { count: 1, inletCorrectionMeters: 0.02, outletCorrectionMeters: 0.02, sections: [
+      { profile: 'exponential', lengthMeters, inletAreaSquareMeters: throat * taper, outletAreaSquareMeters: throat },
+      { profile: 'straight', lengthMeters: 0.2, inletAreaSquareMeters: throat, outletAreaSquareMeters: throat },
+    ] }
+    const result = boundDuctPathTuning(p, 0.08, 343)
+    if (result.status !== 'resolved') throw new Error(result.reason)
+    expect(verifyDuctTuningCertificate(p, 0.08, 343, jsonRoundTrip(result.certificate))).toBe(true)
+    const residual = (frequency: number) =>
+      2 * Math.PI * frequency * 0.08 * odeFixture(p, frequency).reactance / (1.2 * 343 ** 2) - 1
+    expect(residual(result.lower)).toBeLessThan(0)
+    expect(residual(result.upper)).toBeGreaterThan(0)
+  }
+})
+
 describe('internal duct velocity maxima', () => {
   it('retains a tapered peak after a large finite pressure and flow rescaling', () => {
     // Each pair of quarter waves has a diagonal transfer matrix. A pressure

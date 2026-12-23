@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { analyzeFilteredVoltageLimit, analyzeOperatingDrive } from './operating'
-import { lr24AttenuationDb } from './filters'
+import { analyzeFilteredVoltageLimit, analyzeOperatingDrive, analyzeOutputLimit } from './operating'
+import { designBiquad, lr24AttenuationDb } from './filters'
 
 const source = {
   perDriverReferenceVoltage: 2,
@@ -394,5 +394,16 @@ describe('operating analysis', () => {
         filter: { gainDb: 6200 },
       }),
     ).toThrow(/numeric range/i)
+  })
+
+  it('matches pre-designed biquads in voltage-limit and output-limit analyzers', () => {
+    const eq = { kind: 'peaking' as const, frequencyHz: 28, gainDb: 6, q: 3 }
+    const biquad = designBiquad(eq, 48000)
+    const rawFilter = { digital: { sampleRateHz: 48000, stages: [eq] } }
+    const designed = { digital: { sampleRateHz: 48000, stages: [biquad] } }
+    expect(analyzeFilteredVoltageLimit(source, { maxPortMach: 0.1, filter: rawFilter }))
+      .toEqual(analyzeFilteredVoltageLimit(source, { maxPortMach: 0.1, filter: designed }))
+    expect(analyzeOutputLimit(source, { maxPortMach: 0.1, filter: rawFilter }))
+      .toEqual(analyzeOutputLimit(source, { maxPortMach: 0.1, filter: designed }))
   })
 })

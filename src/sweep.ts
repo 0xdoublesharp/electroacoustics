@@ -4,10 +4,11 @@ import {
   type CircuitInput,
   type CircuitPoint,
 } from './circuit.js'
-import { magnitude, mul } from './complex.js'
+import { isFinitePhasor, magnitude, mul } from './complex.js'
 import { ductPathTuning } from './ductAcoustics.js'
 import { composeFilters, type FilterChain } from './filters.js'
 import { sampleAdaptive, type SamplingOptions } from './sampling.js'
+import { designedFilter, snapshotCircuit } from './snapshot.js'
 import { passiveRadiatorResonanceHz, passiveRadiatorTuningHz } from './passiveRadiator.js'
 
 export interface SweepOptions extends SamplingOptions {
@@ -20,9 +21,10 @@ export function referenceResonanceHz(input: CircuitInput): number {
 }
 
 /** Validate and snapshot the circuit once per sweep or sensitivity case. */
-export function prepareSweep(input: CircuitInput) {
+export function prepareSweep(source: CircuitInput) {
+  const input = snapshotCircuit(source)
   const evaluate = createCircuit(input)
-  return { evaluate, resonanceHz: resonanceForCircuit(input) }
+  return { input, evaluate, resonanceHz: resonanceForCircuit(input) }
 }
 
 function resonanceForCircuit(input: CircuitInput): number {
@@ -75,11 +77,13 @@ function filteredPoint(
   }
   if (
     ![
-      ...Object.values(result.pressurePa),
-      ...Object.values(result.currentAmps),
-      ...Object.values(result.coneVolumeVelocityM3s),
-      ...Object.values(result.mouthVolumeVelocityM3s),
-      ...Object.values(result.radiatorVolumeVelocityM3s ?? {}),
+      result.pressurePa,
+      result.currentAmps,
+      result.coneVolumeVelocityM3s,
+      result.mouthVolumeVelocityM3s,
+      ...(result.radiatorVolumeVelocityM3s ? [result.radiatorVolumeVelocityM3s] : []),
+    ].every(isFinitePhasor) ||
+    ![
       result.radiatorExcursionPeakM ?? 0,
       result.splDb,
       result.coneExcursionPeakM,
@@ -95,23 +99,31 @@ function filteredPoint(
   return result
 }
 
-export function sweepCircuit(input: CircuitInput, options: SweepOptions) {
-  const { evaluate: circuit, resonanceHz } = prepareSweep(input)
+/** Evaluate the circuit with a filter applied, at any frequency. */
+export function createFilteredCircuit(input: CircuitInput, filter?: FilterChain): (frequencyHz: number) => CircuitPoint {
+  const evaluate = createCircuit(input)
+  const chain = filter && designedFilter(filter)
+  return (frequency) => filteredPoint(evaluate(frequency), chain)
+}
+
+export function sweepCircuit(source: CircuitInput, options: SweepOptions) {
+  const { input, evaluate: circuit, resonanceHz } = prepareSweep(source)
+  const filter = options.filter && designedFilter(options.filter)
   const landmarks = [
     input.driver.fsHz,
     resonanceHz,
     ...(options.landmarksHz ?? []),
   ]
   if (input.passiveRadiator) landmarks.push(passiveRadiatorResonanceHz(input.passiveRadiator))
-  if (options.filter?.highpassHz !== undefined)
-    landmarks.push(options.filter.highpassHz)
-  if (options.filter?.lowpassHz !== undefined)
-    landmarks.push(options.filter.lowpassHz)
+  if (filter?.highpassHz !== undefined)
+    landmarks.push(filter.highpassHz)
+  if (filter?.lowpassHz !== undefined)
+    landmarks.push(filter.lowpassHz)
   for (const stage of options.filter?.digital?.stages ?? []) {
     if (stage.kind !== 'biquad') landmarks.push(stage.frequencyHz)
   }
   const sampled = sampleAdaptive(
-    (frequency) => filteredPoint(circuit(frequency), options.filter),
+    (frequency) => filteredPoint(circuit(frequency), filter),
     (p) => [
       p.pressurePa.re,
       p.pressurePa.im,

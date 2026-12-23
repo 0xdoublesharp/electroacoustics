@@ -7,6 +7,7 @@ import {
   binary64Intervals, enclosedOr, exact, ln10, minus, one, quotient, times, type IntervalMath,
 } from './interval.js'
 import type { OutputLimitOptions } from './operating.js'
+import { snapshotBandOptions, snapshotCircuit } from './snapshot.js'
 
 export interface BandOutputLimitOptions extends Omit<OutputLimitOptions, 'driveVoltageRms'> {
   minHz: number
@@ -75,7 +76,7 @@ function needsCircuit(input: CircuitInput, options: Readonly<BandOutputLimitOpti
     (options.maxPortMach !== undefined && input.port !== undefined)
 }
 
-function createUsage<T>(
+function createUsage<T extends { lo: number | bigint; hi: number | bigint }>(
   input: CircuitInput, options: Readonly<BandOutputLimitOptions>, math: IntervalMath<T>,
   filterGain: (frequency: T) => T,
   distributed?: DistributedPortIntervals<T>,
@@ -85,7 +86,7 @@ function createUsage<T>(
     xmaxMeters = 0, ratedPowerWattsPerDriver = 0,
     maxPortMach, maxAmplifierVoltageRms, maxAmplifierCurrentRms, maxRadiatorExcursionPeakM,
   } = options
-  const circuit = needsCircuit(input, options) ? bandCircuit(input, math, maxPortMach !== undefined, distributed) : undefined
+  const circuit = needsCircuit(input, options) ? bandCircuit(input, math, distributed) : undefined
   const coilCurrentFactor = ratedPowerWattsPerDriver > 0 ? quotient(
     root(quotient(exact(input.driver.reOhms), exact(ratedPowerWattsPerDriver))),
     exact((input.quantity ?? 1) / (input.seriesDrivers ?? 1)),
@@ -96,17 +97,24 @@ function createUsage<T>(
     if (circuit) {
       const point = circuit(frequency)
       if (xmaxMeters > 0) active.push(quotient(point.excursion, exact(xmaxMeters)))
-      if (maxPortMach !== undefined) active.push(quotient(point.portMach, exact(maxPortMach)))
       if (ratedPowerWattsPerDriver > 0) active.push(times(point.current, coilCurrentFactor))
       if (maxAmplifierCurrentRms !== undefined)
         active.push(quotient(point.current, exact(maxAmplifierCurrentRms)))
       if (maxRadiatorExcursionPeakM !== undefined)
         active.push(quotient(point.radiatorExcursion, exact(maxRadiatorExcursionPeakM)))
+      if (maxPortMach !== undefined) {
+        // Refining the airspeed cannot change the maximum once its upper bound
+        // is at or below the lower bound of another active constraint.
+        const usage = (mach: T) => quotient(mach, exact(maxPortMach))
+        const others = maximum(active)
+        active.push(usage(point.portMach((mach) => others.lo >= usage(mach).hi)))
+      }
     }
     return times(filterGain(frequency), maximum(active))
   }
 }
 
+/** Evaluate exact spans, keeping each result so that checking a cover does not repeat the search. */
 function dyadicUsage(input: CircuitInput, options: Readonly<BandOutputLimitOptions>) {
   const math = dyadicIntervals
   const gain = bandFilter(options.filter, options.maxHz, math)
@@ -115,12 +123,17 @@ function dyadicUsage(input: CircuitInput, options: Readonly<BandOutputLimitOptio
   const { soundSpeedMps, densityKgM3 } = input.medium
   const distributed = path && needsCircuit(input, options)
     ? distributedPort(path, soundSpeedMps, densityKgM3) : undefined
-  return createUsage(input, options, math, gain, distributed)
+  const evaluate = createUsage(input, options, math, gain, distributed)
+  const known = new Map<string, DyadicInterval>()
+  return (minHz: number, maxHz: number): DyadicInterval => {
+    const key = `${minHz},${maxHz}`
+    const usage = known.get(key) ?? evaluate({ lo: math.exact(minHz).lo, hi: math.exact(maxHz).hi })
+    known.set(key, usage)
+    return usage
+  }
 }
 
-function dyadicSpan({ minHz, maxHz }: FrequencyInterval): DyadicInterval {
-  return { lo: dyadicIntervals.exact(minHz).lo, hi: dyadicIntervals.exact(maxHz).hi }
-}
+type DyadicUsage = ReturnType<typeof dyadicUsage>
 
 function dyadicGap(safe: DyadicInterval, upper: DyadicInterval): DyadicInterval {
   const math = dyadicIntervals
@@ -143,44 +156,46 @@ function requestKey(input: CircuitInput, options: Readonly<BandOutputLimitOption
 
 function replayCertificate(
   input: CircuitInput, options: Readonly<BandOutputLimitOptions>, certificate: Readonly<BandOutputCertificate>,
+  createEvaluator: () => DyadicUsage,
+  matchesRequest: () => boolean = () => certificate.request === requestKey(input, options),
 ): boolean {
   const { minHz, maxHz, toleranceDb = 0.1, maxSplits = 2048 } = options
   const { spans, witnessHz, safeInputVoltageRms: safe, upperInputVoltageRms: upper, errorBoundDb: gap } = certificate
-  if (certificate.version !== 1 || certificate.request !== requestKey(input, options) ||
+  if (certificate.version !== 1 || !matchesRequest() ||
       !Array.isArray(spans) || spans.length === 0 || spans.length > maxSplits + 1 ||
       !Number.isFinite(witnessHz) || witnessHz < minHz || witnessHz > maxHz ||
       !positive(safe) || !positive(upper) || safe > upper || !positive(gap) || gap > toleranceDb)
     return false
   const math = dyadicIntervals
-  const usage = dyadicUsage(input, options)
+  const usage = createEvaluator()
   if (usage === null) return false
   const safeInterval = math.exact(safe)
   let expectedLeft = minHz
   for (const span of spans) {
     if (span.minHz !== expectedLeft || !Number.isFinite(span.maxHz) ||
         span.maxHz <= span.minHz || span.maxHz > maxHz) return false
-    const bound = usage(dyadicSpan(span))
+    const bound = usage(span.minHz, span.maxHz)
     if (math.times(safeInterval, bound).hi > math.one.hi) return false
     expectedLeft = span.maxHz
   }
   if (expectedLeft !== maxHz) return false
-  const witness = usage(math.exact(witnessHz))
+  const witness = usage(witnessHz, witnessHz)
   const upperInterval = math.exact(upper)
   if (math.times(upperInterval, witness).lo < math.one.lo) return false
   return dyadicGap(safeInterval, upperInterval).hi <= math.exact(gap).lo
 }
 
 function confirmPartial(
-  input: CircuitInput, options: Readonly<BandOutputLimitOptions>, spans: readonly FrequencyInterval[],
+  createEvaluator: () => DyadicUsage, spans: readonly FrequencyInterval[],
   witnessHz: number, safe: number | null, upper: number | null,
 ) {
   const math = dyadicIntervals
-  const usage = enclosedOr(() => dyadicUsage(input, options), null)
+  const usage = enclosedOr(createEvaluator, null)
   const safeInputVoltageRms = safe !== null && usage !== null && enclosedOr(() =>
-    spans.every((span) => math.times(math.exact(safe), usage(dyadicSpan(span))).hi <= math.one.hi),
+    spans.every((span) => math.times(math.exact(safe), usage(span.minHz, span.maxHz)).hi <= math.one.hi),
   false) ? safe : null
   const upperInputVoltageRms = upper !== null && usage !== null && enclosedOr(() =>
-    math.times(math.exact(upper), usage(math.exact(witnessHz))).lo >= math.one.lo, false) ? upper : null
+    math.times(math.exact(upper), usage(witnessHz, witnessHz)).lo >= math.one.lo, false) ? upper : null
   const errorBoundDb = safeInputVoltageRms !== null && upperInputVoltageRms !== null
     ? enclosedOr(() => outwardBinary64(
       dyadicGap(math.exact(safeInputVoltageRms), math.exact(upperInputVoltageRms)),
@@ -190,11 +205,16 @@ function confirmPartial(
 
 /** Independently replay an envelope certificate against the original request. */
 export function verifyBandOutputCertificate(
-  input: CircuitInput, options: Readonly<BandOutputLimitOptions>, certificate: Readonly<BandOutputCertificate>,
+  source: CircuitInput, limits: Readonly<BandOutputLimitOptions>, certificate: Readonly<BandOutputCertificate>,
 ): boolean {
   try {
+    const input = snapshotCircuit(source)
+    const options = snapshotBandOptions(limits)
     validateRequest(input, options)
-    return enclosedOr(() => replayCertificate(input, options, certificate), false)
+    return enclosedOr(() => replayCertificate(input, options, certificate, () => dyadicUsage(input, options),
+      // Through v0.2.1 a request left out fields that its objects inherit.
+      () => certificate.request === requestKey(input, options) ||
+        certificate.request === requestKey(source, limits)), false)
   } catch {
     // Malformed external certificates and invalid requests fail closed.
     return false
@@ -203,8 +223,10 @@ export function verifyBandOutputCertificate(
 
 /** Enclose the continuous, small-signal single-tone limit over a closed band. */
 export function analyzeBandOutputLimit(
-  input: CircuitInput, options: Readonly<BandOutputLimitOptions>,
+  source: CircuitInput, limits: Readonly<BandOutputLimitOptions>,
 ): BandOutputLimit {
+  const input = snapshotCircuit(source)
+  const options = snapshotBandOptions(limits)
   validateRequest(input, options)
   const { minHz, maxHz, toleranceDb = 0.1, maxSplits = 2048, maxAmplifierVoltageRms } = options
   const band = { minHz, maxHz }
@@ -217,10 +239,14 @@ export function analyzeBandOutputLimit(
     return { ...empty, status: 'unresolved', unresolvedIntervals: [band], reason: 'numeric-range' }
   if (filterGain === null || (!circuitNeeded && maxAmplifierVoltageRms === undefined))
     return { ...empty, status: 'unbounded', unresolvedIntervals: [], reason: null }
+  // The distributed search already uses dyadic arithmetic, so its bounds also
+  // serve the final check. Other searches use binary64 and are checked afresh.
+  let createEvaluator = () => dyadicUsage(input, options)
   const usage = enclosedOr(() => {
     if (input.port?.ductPath && circuitNeeded) {
-      const evaluate = dyadicUsage(input, options)
-      return (minHz: number, maxHz: number) => outwardBinary64(evaluate!(dyadicSpan({ minHz, maxHz })))
+      const evaluate = createEvaluator()
+      createEvaluator = () => evaluate
+      return (minHz: number, maxHz: number) => outwardBinary64(evaluate!(minHz, maxHz))
     }
     const evaluate = createUsage(input, options, binary64Intervals, filterGain)
     return (min: number, max: number) => evaluate({ lo: min, hi: max })
@@ -275,7 +301,7 @@ export function analyzeBandOutputLimit(
         spans: pending.map(({ minHz, maxHz }) => ({ minHz, maxHz })),
         safeInputVoltageRms: safe, upperInputVoltageRms: upper, errorBoundDb: gap,
       }
-      if (enclosedOr(() => replayCertificate(input, options, certificate), false))
+      if (enclosedOr(() => replayCertificate(input, options, certificate, createEvaluator), false))
         return { status: 'resolved', safeInputVoltageRms: safe, upperInputVoltageRms: upper,
           errorBoundDb: gap, splits, unresolvedIntervals: [], reason: null, certificate }
       return { ...empty, status: 'unresolved', splits, unresolvedIntervals: [band], reason: 'certificate-rejected' }
@@ -287,7 +313,7 @@ export function analyzeBandOutputLimit(
         const local = bracket(lower, p.ceiling).gap
         return local === null || local > toleranceDb
       }).map(({ minHz, maxHz }) => ({ minHz, maxHz }))
-      return { status: 'unresolved', ...confirmPartial(input, options, pending, witnessHz, safe, upper),
+      return { status: 'unresolved', ...confirmPartial(createEvaluator, pending, witnessHz, safe, upper),
         splits, unresolvedIntervals,
         reason: atResolution ? 'frequency-resolution' : 'subdivision-budget' }
     }

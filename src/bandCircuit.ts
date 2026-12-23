@@ -1,13 +1,15 @@
 import type { CircuitInput } from './circuit.js'
 import type { IntervalMath } from './interval.js'
+import { coilBranch, coilBranchKeys } from './voiceCoil.js'
 
 export interface DistributedPortIntervals<T> {
   mass: T
-  response(frequency: T): { throatFlow: T; reactance: T; peak(): T }
+  /** The peak search may stop once a sound but loose bound is known to be dominated. */
+  response(frequency: T): { throatFlow: T; reactance: T; peak(dominated: (bound: T) => boolean): T }
 }
 
 /** Enclose the cleared circuit equations in circuit.ts per terminal RMS volt. */
-export function bandCircuit<T>(input: CircuitInput, math: IntervalMath<T>, measureMach: boolean,
+export function bandCircuit<T>(input: CircuitInput, math: IntervalMath<T>,
   distributed?: DistributedPortIntervals<T>) {
   const { exact, minus, one, pi, plus, quotient, root, square, times, zero } = math
   type Phasor = { re: T; im: T }
@@ -35,17 +37,33 @@ export function bandCircuit<T>(input: CircuitInput, math: IntervalMath<T>, measu
   const mass = quotient(one, times(square(fs), compliance))
   const resistance = quotient(times(fs, mass), exact(driver.qms))
   const re = exact(driver.reOhms)
+  const le = exact(driver.leHenries)
+  const currentScale = quotient(parallel, series)
   const bl2 = quotient(times(times(fs, mass), re), exact(driver.qes))
   const motorDrive = quotient(root(bl2), series)
   const coneArea = times(count, exact(driver.sdM2))
   const coupling = times(count, area)
+  const branchElements = Object.fromEntries(coilBranchKeys.map((key) =>
+    [key, driver[key] === undefined ? undefined : exact(driver[key])]))
+  const coil = coilBranch(branchElements, { ...math, two: exact(2) })
+  const electrical = (omega: T): Phasor => {
+    const series = { re, im: times(omega, le) }
+    if (!coil) return series
+    const { conductance, susceptance } = coil(omega)
+    const norm = plus(square(conductance), square(susceptance))
+    return add(series, { re: quotient(conductance, norm), im: quotient(susceptance, norm) })
+  }
 
+  const portArea = port && !distributed ? exact(port.areaM2!) : zero
   const portMass = distributed?.mass ??
-    (port ? quotient(times(rho, exact(port.effectiveLengthM!)), exact(port.areaM2!)) : zero)
+    (port ? quotient(times(rho, exact(port.effectiveLengthM!)), portArea) : zero)
   const radiatorArea = radiator ? times(exact(radiator.quantity ?? 1), exact(radiator.sdM2)) : zero
   const radiatorAreaTerm = radiator ? times(radiatorArea, exact(radiator.sdM2)) : zero
+  const radiatorResistance = radiator ? exact(radiator.mechanicalResistanceNsPerM) : zero
+  const radiatorMass = radiator ? exact(radiator.movingMassKg) : zero
+  const radiatorCompliance = radiator ? exact(radiator.complianceMPerN) : zero
   const characteristic = port ? root(quotient(portMass, cab))
-    : radiator ? root(quotient(exact(radiator.movingMassKg), times(radiatorAreaTerm, cab)))
+    : radiator ? root(quotient(radiatorMass, times(radiatorAreaTerm, cab)))
     : quotient(one, times(times(fs, cab), root(plus(one,
       quotient(times(exact(driver.vasM3), count), exact(input.volumeM3))))))
   const portResistance = port && port.quality !== Infinity
@@ -64,9 +82,8 @@ export function bandCircuit<T>(input: CircuitInput, math: IntervalMath<T>, measu
     } : real(zero)
     const base = { re: conductance, im: times(omega, cab) }
     const branch = duct ? { re: times(portResistance, duct.throatFlow), im: duct.reactance } : radiator ? {
-      re: exact(radiator.mechanicalResistanceNsPerM),
-      im: minus(times(omega, exact(radiator.movingMassKg)),
-        quotient(one, times(omega, exact(radiator.complianceMPerN)))),
+      re: radiatorResistance,
+      im: minus(times(omega, radiatorMass), quotient(one, times(omega, radiatorCompliance))),
     } : real(one)
     const admittance = duct ? add(mul(base, branch), yPort)
       : radiator ? add(mul(base, branch), real(radiatorAreaTerm)) : add(base, yPort)
@@ -74,19 +91,20 @@ export function bandCircuit<T>(input: CircuitInput, math: IntervalMath<T>, measu
       re: resistance, im: minus(times(omega, mass), quotient(one, times(omega, compliance))),
     }, admittance), mul(real(coupling), branch))
     const denominator = magnitude(add(
-      mul({ re, im: times(omega, exact(driver.leHenries)) }, mech),
+      mul(electrical(omega), mech),
       mul(real(bl2), admittance),
     ))
     const coneVelocity = quotient(times(motorDrive, magnitude(admittance)), denominator)
     // The same throat-flow factor occurs in branch admittance and in the
     // throat-to-mouth ratio. Cancel it before evaluating the interior speed.
-    const portSpeedFactor = !measureMach ? zero : duct ? duct.peak()
-      : port ? quotient(magnitude(yPort), exact(port.areaM2!)) : zero
+    const machFor = (speedFactor: T) => quotient(times(times(times(peak, motorDrive), coneArea), speedFactor),
+      times(denominator, speed))
     return {
       excursion: quotient(times(peak, coneVelocity), omega),
-      current: quotient(times(quotient(parallel, series), magnitude(mech)), denominator),
-      portMach: quotient(times(times(times(peak, motorDrive), coneArea), portSpeedFactor),
-        times(denominator, speed)),
+      current: quotient(times(currentScale, magnitude(mech)), denominator),
+      portMach: (dominated: (mach: T) => boolean) => machFor(duct
+        ? duct.peak((bound) => dominated(machFor(bound)))
+        : port ? quotient(magnitude(yPort), portArea) : zero),
       radiatorExcursion: radiator ? quotient(times(times(times(peak, motorDrive), coneArea), radiatorAreaTerm),
         times(times(denominator, omega), radiatorArea)) : zero,
     }

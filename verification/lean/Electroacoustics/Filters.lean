@@ -72,6 +72,24 @@ theorem centered_denominator_ne_zero {a1 a2 x y : ℝ}
     rw [hneg', mul_neg, mul_one] at hr
     linarith
 
+/-- A stable stage whose numerator equals its denominator has unit magnitude at
+    every frequency, so the runtime and the replay model may cancel it. -/
+theorem unity_biquad_magnitude {a1 a2 x y : ℝ}
+    (h : StableCoefficients a1 a2) (unit : x ^ 2 + y ^ 2 = 1) :
+    ‖centered 1 a1 a2 x y‖ / ‖centered 1 a1 a2 x y‖ = 1 :=
+  div_self (norm_ne_zero_iff.mpr (centered_denominator_ne_zero h unit))
+
+/-- Negating the odd coefficients and measuring the angle from Nyquist
+    conjugates the transfer. -/
+theorem mirrored_transfer (b0 b1 b2 a1 a2 x y : ℝ) :
+    centered b0 (-b1) b2 (-x) y / centered 1 (-a1) a2 (-x) y =
+      starRingEnd ℂ (centered b0 b1 b2 x y / centered 1 a1 a2 x y) := by
+  have mirror (c0 c1 c2 : ℝ) :
+      centered c0 (-c1) c2 (-x) y = -starRingEnd ℂ (centered c0 c1 c2 x y) := by
+    apply Complex.ext <;> simp [centered]
+    ring
+  rw [mirror, mirror, map_div₀, neg_div_neg_eq]
+
 theorem centered_dc (b0 b1 b2 : ℝ) : centered b0 b1 b2 1 0 = (b0 + b1 + b2 : ℝ) := by
   apply Complex.ext
   · simp only [centered, Complex.ofReal_re]

@@ -43,6 +43,40 @@ it('keeps group delay accurate when a reserved band edge coincides with vent tun
   expect(summary.maxGroupDelayMs).toBeCloseTo(expected, 3)
 })
 
+it('keeps group delay accurate when a solved duct tuning lands beside the requested frequency', () => {
+  const ductPath: api.DuctPath = {
+    count: 1, inletCorrectionMeters: 0, outletCorrectionMeters: 0.03,
+    sections: [
+      { profile: 'conical', lengthMeters: 0.01, inletAreaSquareMeters: 0.003, outletAreaSquareMeters: 0.046 },
+      { profile: 'conical', lengthMeters: 1, inletAreaSquareMeters: 0.046, outletAreaSquareMeters: 0.025 },
+    ],
+  }
+  const box = {
+    ...circuitFixture, volumeM3: api.ductVolumeForTuning(ductPath, 28, 343),
+    leakageQuality: 15, absorptionQuality: 30, port: { ductPath, quality: 7 },
+  }
+  // The solved resonance can round to a separate sample about 6e-14 Hz away.
+  // Add an explicit neighbor so the case does not depend on its last bits.
+  const { points } = api.sweepCircuit(box, {
+    minHz: 12, maxHz: 130, reservedLandmarksHz: [28], landmarksHz: [28 * (1 + 1e-14)],
+  })
+  const at = api.createCircuit(box)
+  const h = 0.0001
+  const ratio = api.div(at(28 - h).pressurePa, at(28 + h).pressurePa)
+  const expected = 1000 * Math.atan2(ratio.im, ratio.re) / (4 * Math.PI * h)
+  const delays = api.responseGroupDelayMs(points)
+  const nearby = delays.filter((_, i) => Math.abs(points[i]!.frequency - 28) < 1e-9)
+  expect(nearby.length).toBeGreaterThan(1)
+  for (const delay of nearby) expect(Math.abs(delay! - expected)).toBeLessThan(0.05)
+})
+
+it('uses the direct slope of closely spaced samples when no outer slope exists', () => {
+  const points = [1, 1 + 1e-10, 1 + 2e-10].map(frequency => ({
+    frequency, pressurePa: api.c(Math.cos(frequency), -Math.sin(frequency)),
+  }))
+  for (const delay of api.responseGroupDelayMs(points)) expect(delay).toBeCloseTo(1000 / (2 * Math.PI), 2)
+})
+
 it('shares resolvable slopes across adjacent boundaries without crossing pressure nulls', () => {
   const next = 1 + Number.EPSILON
   const points = [0.5, 1, next, next + Number.EPSILON, 2].map(frequency => ({
@@ -66,6 +100,16 @@ it('scales the mass-controlled reference with wiring, distance and radiation con
   expect(changed - baseline).toBeCloseTo(-20 * Math.log10(4), 10)
   expect(() => api.massControlledSplDb({ ...circuitFixture, voltageRms: 0 })).toThrow(RangeError)
   expect(() => api.massControlledSplDb({ ...circuitFixture, distanceM: 0 })).toThrow(RangeError)
+  expect(() => api.massControlledSplDb({ ...circuitFixture, voltageRms: 1e300, distanceM: 1e-300 })).toThrow(/pressure/)
+  for (const invalid of [
+    { driver: { ...circuitFixture.driver, fsHz: -25, qes: -0.45 } },
+    { voltageRms: -2.83, driver: { ...circuitFixture.driver, sdM2: -0.05 } },
+    { distanceM: -1, radiationSolidAngle: -2 * Math.PI },
+    { quantity: 1.5 },
+    { quantity: 2, seriesDrivers: 3 },
+    { driver: { ...circuitFixture.driver, qms: -8, leHenries: -0.001 } },
+  ])
+    expect(() => api.massControlledSplDb({ ...circuitFixture, ...invalid })).toThrow(RangeError)
 })
 
 it('keeps exact pressure nulls out of group delay and validates sample and band inputs', () => {

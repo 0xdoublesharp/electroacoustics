@@ -180,12 +180,12 @@ theorem boxExp_sound {prec : ℕ} {a out : Box} {x : ℝ}
     simpa [hx] using point_sound 1
   · exact expReduced_sound ha h
 
-def logTwo : Box := ⟨0.6931471803, 0.6931471808⟩
+def logTwo : Box := ⟨0.6931471805599453, 0.69314718055994532⟩
 
 private theorem logTwo_sound : logTwo.Contains (Real.log 2) := by
   constructor
-  · convert log_two_bracket.1.le using 1; norm_num [logTwo]
-  · convert log_two_bracket.2.le using 1; norm_num [logTwo]
+  · convert log_two_tight.1.le using 1; norm_num [logTwo]
+  · convert log_two_tight.2.le using 1; norm_num [logTwo]
 
 def logExponent (lo : ℚ) : ℤ :=
   let e := (lo.num.natAbs.log2 : ℤ) - (lo.den.log2 : ℤ)
@@ -583,6 +583,24 @@ def sectionRadius (o : Arithmetic α) (s : SectionModel α) (profile : Profile) 
 def sectionSlope (o : Arithmetic α) (s : SectionModel α) (profile : Profile) (radius : α) : α :=
   if profile = .exponential then s.growth else o.div s.radialSlope radius
 
+/-- Coefficient of the sine term in the volume-flow entry. For an exponential section
+    `k² - g² + g²` is `k²`, which avoids subtracting correlated enclosures. -/
+def sectionCurvature (o : Arithmetic α) (s : SectionModel α) (profile : Profile)
+    (k2 inletSlope : α) : α :=
+  if profile = .exponential then k2
+  else o.add (o.sub k2 (o.square s.growth)) (o.mul inletSlope s.outletSlope)
+
+/-- The cancelled coefficient equals `q² + g₀ g₁` from `sectionTransfer` for every profile. -/
+theorem sectionCurvature_exact (s : Section) (k2 radius : ℝ) :
+    let model := sectionModel realArithmetic s
+    let inletSlope := sectionSlope realArithmetic model s.profile radius
+    sectionCurvature realArithmetic model s.profile k2 inletSlope =
+      (k2 - model.growth ^ 2) + inletSlope * model.outletSlope := by
+  by_cases he : s.profile = .exponential
+  · simp only [sectionCurvature, sectionSlope, sectionModel, he, ite_true]
+    ring
+  · simp only [sectionCurvature, he, ite_false, realArithmetic]
+
 /-- Prepare the section parameters once for all its position evaluations. -/
 def withSectionModel (o : Arithmetic α) (s : SectionModel α) (k : SectionModel α → β) : β :=
   o.withValue s.length fun length =>
@@ -611,7 +629,7 @@ def position (o : Arithmetic α) (s : SectionModel α) (profile : Profile)
     let a := o.mul ratio (o.sub wave.1 (o.mul s.outletSlope sineOverQ))
     let b := o.mul (o.div density area) sineOverQ
     let c := o.mul (o.div area density)
-      (o.add (o.mul (o.add q2 (o.mul inletSlope s.outletSlope)) sineOverQ)
+      (o.add (o.mul (sectionCurvature o s profile k2 inletSlope) sineOverQ)
         (o.mul (o.sub s.outletSlope inletSlope) wave.1))
     let d := o.div (o.add wave.1 (o.mul inletSlope sineOverQ)) ratio
     ((o.add (o.mul a downstream.1) (o.mul b downstream.2),
@@ -721,6 +739,17 @@ private theorem position_sound (p : ℕ) (s : Section) {k d f : Option Box} {k' 
   have hratio := Approx.div (p := p) hout hr
   have hrem := Approx.mul (p := p) hl (Approx.sub (p := p) (Approx.rat p 1) hf)
   have hq2 := Approx.sub (p := p) hk (Approx.square (p := p) hg)
+  have hcurve : Approx
+      (sectionCurvature (intervalArithmetic p) (sectionModel (intervalArithmetic p) s) s.profile k
+        (sectionSlope (intervalArithmetic p) (sectionModel (intervalArithmetic p) s) s.profile
+          (sectionRadius (intervalArithmetic p) (sectionModel (intervalArithmetic p) s) s.profile f)))
+      (sectionCurvature realArithmetic (sectionModel realArithmetic s) s.profile k'
+        (sectionSlope realArithmetic (sectionModel realArithmetic s) s.profile
+          (sectionRadius realArithmetic (sectionModel realArithmetic s) s.profile f'))) := by
+    by_cases he : s.profile = .exponential
+    · simpa only [sectionCurvature, he, ite_true] using hk
+    · simpa only [sectionCurvature, he, ite_false] using
+        Approx.add (p := p) hq2 (Approx.mul (p := p) hi hsl)
   obtain ⟨hc, hz⟩ := Approx.wave (p := p) (Approx.mul (p := p) hq2 (Approx.square (p := p) hrem))
   have hsin := Approx.mul (p := p) hrem hz
   have harea := Approx.mul (p := p) hr hout
@@ -728,7 +757,7 @@ private theorem position_sound (p : ℕ) (s : Section) {k d f : Option Box} {k' 
   have hb := Approx.mul (p := p) (Approx.div (p := p) hd harea) hsin
   have hc' := Approx.mul (p := p) (Approx.div (p := p) harea hd)
     (Approx.add (p := p)
-      (Approx.mul (p := p) (Approx.add (p := p) hq2 (Approx.mul (p := p) hi hsl)) hsin)
+      (Approx.mul (p := p) hcurve hsin)
       (Approx.mul (p := p) (Approx.sub (p := p) hsl hi) hc))
   have hd' := Approx.div (p := p) (Approx.add (p := p) hc (Approx.mul (p := p) hi hsin)) hratio
   simp only [position, Arithmetic.withValue_eq]

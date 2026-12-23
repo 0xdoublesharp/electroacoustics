@@ -1,11 +1,11 @@
-import { dyadicIntervals as math, outwardBinary64, type DyadicInterval as Box } from './dyadicInterval.js'
+import { divideBy, dyadicIntervals as math, outwardBinary64, type DyadicInterval as Box } from './dyadicInterval.js'
 import type { DuctPath } from './ductAcoustics.js'
+import { bitLength } from './binary64.js'
 import { enclosedOr, IntervalRangeError } from './interval.js'
 
 const { exact, minus, one, pi, plus, quotient, root, square, times, zero } = math
 const scale = one.lo
 const two = exact(2)
-const four = exact(4)
 const tau = times(two, pi)
 const integerMax = (a: bigint, b: bigint) => a > b ? a : b
 const absolute = ({ lo, hi }: Box): Box => ({
@@ -76,8 +76,10 @@ export function validateDuctPath(path: DuctPath) {
     throw new RangeError(
       'Duct end correction exceeds supported 1000 meter range',
     )
-  for (const s of path.sections) {
+  for (let i = 0; i < path.sections.length; i += 1) {
+    const s = path.sections[i]
     if (
+      !s || typeof s !== 'object' ||
       ![
         s.lengthMeters,
         s.inletAreaSquareMeters,
@@ -137,6 +139,11 @@ export function validateDuctTuning(path: DuctPath, volume: number, speed: number
     throw new RangeError('Invalid cavity parameters')
 }
 
+const quarter = divideBy(4)
+const cosineDivisors = Array.from({ length: 11 }, (_, i) => divideBy((2 * i + 2) * (2 * i + 1)))
+const sincDivisors = Array.from({ length: 11 }, (_, i) => divideBy((2 * i + 2) * (2 * i + 3)))
+const oddReciprocals = Array.from({ length: 40 }, (_, k) => quotient(one, exact(2 * k + 1)))
+
 /** C(t) = cos(sqrt(t)), S(t) = sinc(sqrt(t)) with their real hyperbolic
  * continuations for t < 0. The power series remains regular at cutoff.
  */
@@ -144,15 +151,15 @@ function wave(t: Box): [Box, Box] {
   if (absolute(t).hi > scale << 20n) throw new IntervalRangeError()
   let doublings = 0
   while (absolute(t).hi > scale) {
-    t = quotient(t, four)
+    t = quarter(t)
     doublings += 1
   }
   const negative = minus(zero, t)
   let c = one
   let s = one
   for (let n = 11; n > 0; n -= 1) {
-    c = plus(one, quotient(times(negative, c), exact(2 * n * (2 * n - 1))))
-    s = plus(one, quotient(times(negative, s), exact(2 * n * (2 * n + 1))))
+    c = plus(one, cosineDivisors[n - 1]!(times(negative, c)))
+    s = plus(one, sincDivisors[n - 1]!(times(negative, s)))
   }
   // The absolute tail of each series on |t| ≤ 1 is at most 2/24!.
   const error = scale >> 70n
@@ -165,25 +172,30 @@ function wave(t: Box): [Box, Box] {
   return [c, s]
 }
 
+const log2 = range(0.6931471805599453, 0.6931471805599454)
+const releasedLog2 = range(0.6931471803, 0.6931471808)
+
 /** Log by range reduction and the odd atanh series. */
-export function ductLogRatio(value: Box): Box {
-  const expt = value.lo.toString(2).length - scale.toString(2).length
+export function ductLogRatio(value: Box, logTwo = log2): Box {
+  const expt = bitLength(value.lo) - bitLength(scale)
   const reduced = quotient(value, exact(2 ** expt))
   const t = quotient(minus(reduced, one), plus(reduced, one))
   if (2n * absolute(t).hi > scale) throw new IntervalRangeError()
   const t2 = square(t)
   let poly = zero
   for (let k = 39; k >= 0; k -= 1)
-    poly = plus(quotient(one, exact(2 * k + 1)), times(t2, poly))
+    poly = plus(oddReciprocals[k]!, times(t2, poly))
   // On |t| ≤ 1/2 the remaining geometric tail is below 2^-79.
   const tail = scale >> 79n
-  const log2 = range(0.6931471803, 0.6931471808)
-  return plus(plus(times(times(two, t), poly), { lo: -tail, hi: tail }), times(exact(expt), log2))
+  return plus(plus(times(times(two, t), poly), { lo: -tail, hi: tail }), times(exact(expt), logTwo))
 }
 
 type State = { pressurePerOmega: Box; flow: Box }
 
-function sections(path: DuctPath, speed: number, density: number) {
+/** Fit certificates bind an exact sensitivity floor. Releases through v0.2.1
+ * enclosed exponential sections less tightly, and replay can select that form.
+ */
+function sections(path: DuctPath, speed: number, density: number, released = false) {
   const rho = exact(density)
   const inertance = exact(path.inertanceFactor ?? 1)
   const waveNumberPerHz = quotient(times(tau,
@@ -203,51 +215,64 @@ function sections(path: DuctPath, speed: number, density: number) {
     const length = exact(lengthMeters)
     const exponential = profile === 'exponential'
     const radialSlope = quotient(minus(rOut, rIn), length)
-    const growth = exponential ? quotient(ductLogRatio(quotient(rOut, rIn)), length) : zero
+    const growth = exponential ? quotient(ductLogRatio(quotient(rOut, rIn), released ? releasedLog2 : log2), length) : zero
     const outletSlope = exponential ? growth : quotient(radialSlope, rOut)
-    function position(k2: Box, fraction: Box, state: State) {
+    // Geometry does not depend on frequency.
+    function geometry(fraction: Box) {
       const radius = exponential ? times(rIn, math.exp(times(times(growth, length), fraction))) :
         plus(rIn, times(minus(rOut, rIn), fraction))
       const ratio = quotient(rOut, radius)
       const inletSlope = exponential ? growth : quotient(radialSlope, radius)
-      const q2 = minus(k2, square(growth))
       const remaining = times(length, minus(one, fraction))
-      const [cosine, sinc] = wave(times(q2, square(remaining)))
-      const sineOverQ = times(remaining, sinc)
       const area = times(radius, rOut)
-      const a = times(ratio, minus(cosine, times(outletSlope, sineOverQ)))
-      const b = times(quotient(sectionDensity, area), sineOverQ)
-      const c = times(quotient(area, sectionDensity), plus(
-        times(plus(q2, times(inletSlope, outletSlope)), sineOverQ),
-        times(minus(outletSlope, inletSlope), cosine)))
-      const d = quotient(plus(cosine, times(inletSlope, sineOverQ)), ratio)
-      return {
-        pressurePerOmega: plus(times(a, state.pressurePerOmega), times(b, state.flow)),
-        flow: minus(times(d, state.flow), times(c, state.pressurePerOmega)),
-        area: square(radius),
-      }
+      return { area, ratio, inletSlope, remaining, remainingSquared: square(remaining), localArea: square(radius),
+        areaOverDensity: quotient(area, sectionDensity), slopeProduct: times(inletSlope, outletSlope),
+        slopeChange: minus(outletSlope, inletSlope) }
     }
-    return position
+    const growthSquared = square(growth)
+    // For an exponential section q² + g² is k². Subtracting and adding the
+    // enclosed g² instead can swamp k² in a short, steep flare.
+    const cancelled = exponential && !released
+    function flowAt(k2: Box, state: State, { ratio, inletSlope, remaining, remainingSquared,
+      areaOverDensity, slopeProduct, slopeChange }: ReturnType<typeof geometry>) {
+      const q2 = minus(k2, growthSquared)
+      const [cosine, sinc] = wave(times(q2, remainingSquared))
+      const sineOverQ = times(remaining, sinc)
+      const c = times(areaOverDensity, plus(times(cancelled ? k2 : plus(q2, slopeProduct), sineOverQ), times(slopeChange, cosine)))
+      const d = quotient(plus(cosine, times(inletSlope, sineOverQ)), ratio)
+      return { cosine, sineOverQ, flow: minus(times(d, state.flow), times(c, state.pressurePerOmega)) }
+    }
+    const inletGeometry = geometry(zero)
+    const densityOverArea = quotient(sectionDensity, inletGeometry.area)
+    return {
+      inletState(k2: Box, state: State): State {
+        const { cosine, sineOverQ, flow } = flowAt(k2, state, inletGeometry)
+        const a = times(inletGeometry.ratio, minus(cosine, times(outletSlope, sineOverQ)))
+        const b = times(densityOverArea, sineOverQ)
+        return { pressurePerOmega: plus(times(a, state.pressurePerOmega), times(b, state.flow)), flow }
+      },
+      speedAt(k2: Box, state: State, fraction: Box): Box {
+        const local = geometry(fraction)
+        return quotient(absolute(flowAt(k2, state, local).flow), local.localArea)
+      },
+    }
   }).reverse()
 
   return (frequencies: Box) => {
     const k2 = square(times(waveNumberPerHz, frequencies))
     let state: State = { pressurePerOmega: outlet, flow: one }
-    const positions = models.map((position) => {
+    const positions = models.map(({ inletState, speedAt }) => {
       const downstream = state
-      state = position(k2, zero, state)
-      return (fraction: Box) => {
-        const value = position(k2, fraction, downstream)
-        return quotient(absolute(value.flow), value.area)
-      }
+      state = inletState(k2, state)
+      return (fraction: Box) => speedAt(k2, downstream, fraction)
     })
     const numeratorPerOmega = plus(state.pressurePerOmega, times(inlet, state.flow))
     return { count, numeratorPerOmega, denominator: state.flow, positions }
   }
 }
 
-export function distributedPort(path: DuctPath, speed: number, rho: number) {
-  const at = sections(path, speed, rho)
+export function distributedPort(path: DuctPath, speed: number, rho: number, released = false) {
+  const at = sections(path, speed, rho, released)
   // At zero frequency the flow is constant and pressure per angular
   // frequency is the integrated acoustic mass with the end corrections.
   const dc = at(zero)
@@ -258,7 +283,7 @@ export function distributedPort(path: DuctPath, speed: number, rho: number) {
       return {
         throatFlow: times(count, denominator),
         reactance: times(times(tau, frequency), numeratorPerOmega),
-        peak: () => spatialPeak(positions, scale >> 11n, 64, true).bound,
+        peak: (dominated: (bound: Box) => boolean) => spatialPeak(positions, scale >> 11n, 64, true, dominated).bound,
       }
     },
   }
@@ -353,9 +378,11 @@ function tuningResidual(path: DuctPath, volume: number, speed: number) {
   }
 }
 
-/** Replay the bracket and the exclusion of all earlier roots. */
-export function verifyDuctTuningCertificate(path: DuctPath, volumeM3: number, soundSpeed: number,
-  certificate: Readonly<DuctTuningCertificate>, options: DuctBoundOptions = {}): boolean {
+type TuningResidual = ReturnType<typeof tuningResidual>
+
+function replayTuningCertificate(path: DuctPath, volumeM3: number, soundSpeed: number,
+  certificate: Readonly<DuctTuningCertificate>, options: DuctBoundOptions,
+  createResidual: () => TuningResidual): boolean {
   try {
     validateDuctTuning(path, volumeM3, soundSpeed)
     const effective = settings(options, tuningTolerance)
@@ -365,7 +392,7 @@ export function verifyDuctTuningCertificate(path: DuctPath, volumeM3: number, so
         !positive(lower) || !(upper > lower) || !withinTolerance(lower, upper, relativeTolerance) ||
         !Array.isArray(earlierSpans) || earlierSpans.length === 0 || earlierSpans.length > effective.maxSplits + 1)
       return false
-    const residual = tuningResidual(path, volumeM3, soundSpeed)
+    const residual = createResidual()
     if (residual(lower, lower).value.hi >= 0n || residual(upper, upper).value.lo < 0n ||
         containsZero(residual(lower, upper).denominator))
       return false
@@ -381,13 +408,29 @@ export function verifyDuctTuningCertificate(path: DuctPath, volumeM3: number, so
   }
 }
 
+/** Replay the bracket and the exclusion of all earlier roots. */
+export function verifyDuctTuningCertificate(path: DuctPath, volumeM3: number, soundSpeed: number,
+  certificate: Readonly<DuctTuningCertificate>, options: DuctBoundOptions = {}): boolean {
+  return replayTuningCertificate(path, volumeM3, soundSpeed, certificate, options,
+    () => tuningResidual(path, volumeM3, soundSpeed))
+}
+
 export function tuningBounds(path: DuctPath, volume: number, speed: number, estimate: number,
   options: DuctBoundOptions): DuctBound<DuctTuningCertificate> {
   const effective = settings(options, tuningTolerance)
   const { relativeTolerance, maxSplits } = effective
   let splits = 0
   return enclosedOr((): DuctBound<DuctTuningCertificate> => {
-    const residual = tuningResidual(path, volume, speed)
+    const rawResidual = tuningResidual(path, volume, speed)
+    const cache = new Map<string, ReturnType<TuningResidual>>()
+    const residual: TuningResidual = (lo, hi) => {
+      const key = `${lo},${hi}`
+      const hit = cache.get(key)
+      if (hit !== undefined) return hit
+      const value = rawResidual(lo, hi)
+      cache.set(key, value)
+      return value
+    }
     const radius = estimate * relativeTolerance * 0.45
     const lower = estimate - radius
     const upper = estimate + radius
@@ -414,7 +457,7 @@ export function tuningBounds(path: DuctPath, volume: number, speed: number, esti
       version: 1, request: requestKey(path, [volume, speed], effective),
       lower, upper, earlierSpans, relativeTolerance,
     }
-    if (!verifyDuctTuningCertificate(path, volume, speed, certificate, options))
+    if (!replayTuningCertificate(path, volume, speed, certificate, options, () => residual))
       return { status: 'unresolved', reason: 'certificate-rejected', splits }
     return { status: 'resolved', lower, upper, splits, certificate }
   }, { status: 'unresolved', reason: 'numeric-range', splits })
@@ -427,9 +470,9 @@ function normalizedPositions(path: DuctPath, frequency: number, speed: number, d
   return positions.map((evaluate): Position => (fraction) => quotient(evaluate(fraction), normalization))
 }
 
-/** Replay a point witness and the upper envelope of every section. */
-export function verifyDuctPeakVelocityCertificate(path: DuctPath, frequency: number, soundSpeed: number,
-  density: number, certificate: Readonly<DuctPeakVelocityCertificate>, options: DuctBoundOptions = {}): boolean {
+function replayPeakVelocityCertificate(path: DuctPath, frequency: number, soundSpeed: number,
+  density: number, certificate: Readonly<DuctPeakVelocityCertificate>, options: DuctBoundOptions,
+  createPositions: () => readonly Position[] | null): boolean {
   try {
     validateDuctPath(path)
     validateAcoustic(frequency, soundSpeed, density)
@@ -444,7 +487,7 @@ export function verifyDuctPeakVelocityCertificate(path: DuctPath, frequency: num
     if (!Number.isInteger(sectionIndex) || sectionIndex < 0 || sectionIndex >= path.sections.length ||
         !inRange(fraction, 0, 1))
       return false
-    const positions = normalizedPositions(path, frequency, soundSpeed, density)
+    const positions = createPositions()
     if (positions === null || positions.at(-1 - sectionIndex)!(exact(fraction)).lo < exact(lower).hi)
       return false
     const ceiling = exact(upper).lo
@@ -469,13 +512,31 @@ export function verifyDuctPeakVelocityCertificate(path: DuctPath, frequency: num
   }
 }
 
+/** Replay a point witness and the upper envelope of every section. */
+export function verifyDuctPeakVelocityCertificate(path: DuctPath, frequency: number, soundSpeed: number,
+  density: number, certificate: Readonly<DuctPeakVelocityCertificate>, options: DuctBoundOptions = {}): boolean {
+  return replayPeakVelocityCertificate(path, frequency, soundSpeed, density, certificate, options,
+    () => normalizedPositions(path, frequency, soundSpeed, density))
+}
+
 export function peakVelocityBounds(path: DuctPath, frequency: number, speed: number, rho: number,
   options: DuctBoundOptions): DuctBound<DuctPeakVelocityCertificate> {
   const effective = settings(options, peakVelocityTolerance)
   const { relativeTolerance, maxSplits } = effective
   return enclosedOr((): DuctBound<DuctPeakVelocityCertificate> => {
-    const positions = normalizedPositions(path, frequency, speed, rho)
-    if (positions === null) return { status: 'unresolved', reason: 'pole', splits: 0 }
+    const rawPositions = normalizedPositions(path, frequency, speed, rho)
+    if (rawPositions === null) return { status: 'unresolved', reason: 'pole', splits: 0 }
+    const positions = rawPositions.map((evaluate): Position => {
+      const cache = new Map<string, Box>()
+      return (fraction) => {
+        const key = `${fraction.lo},${fraction.hi}`
+        const hit = cache.get(key)
+        if (hit !== undefined) return hit
+        const value = evaluate(fraction)
+        cache.set(key, value)
+        return value
+      }
+    })
     const { bound, splits, witness, pending } = spatialPeak(positions, exact(relativeTolerance).lo, maxSplits, false)
     const { lo: lower, hi: upper } = outwardBinary64(bound)
     if (!withinTolerance(lower, upper, relativeTolerance))
@@ -488,7 +549,7 @@ export function peakVelocityBounds(path: DuctPath, frequency: number, speed: num
       lower, upper, relativeTolerance, sectionSpans,
       witness: { sectionIndex: positions.length - 1 - witness.sectionIndex, fraction: witness.fraction },
     }
-    if (!verifyDuctPeakVelocityCertificate(path, frequency, speed, rho, certificate, options))
+    if (!replayPeakVelocityCertificate(path, frequency, speed, rho, certificate, options, () => positions))
       return { status: 'unresolved', reason: 'certificate-rejected', splits }
     return { status: 'resolved', lower, upper, splits, certificate }
   }, { status: 'unresolved', reason: 'numeric-range', splits: 0 })
@@ -497,10 +558,11 @@ export function peakVelocityBounds(path: DuctPath, frequency: number, speed: num
 /** Each position box covers the whole frequency span. The lower bound
  * uses a single witness position whose bound holds at every frequency.
  */
-function spatialPeak(positions: readonly Position[], tolerance: bigint, maxSplits: number, joint: boolean) {
+function spatialPeak(positions: readonly Position[], tolerance: bigint, maxSplits: number, joint: boolean,
+  dominated?: (bound: Box) => boolean) {
   let floor = positions[0]!(one).lo
   let witness = { sectionIndex: 0, fraction: 1 }
-  const bound = (index: number, lo: number, hi: number) => {
+  const enclose = (index: number, lo: number, hi: number) => {
     const evaluate = positions[index]!
     const middle = lo + (hi - lo) / 2
     const sample = evaluate(exact(middle))
@@ -510,16 +572,17 @@ function spatialPeak(positions: readonly Position[], tolerance: bigint, maxSplit
     }
     return { index, lo, hi, middle, sample, ceiling: evaluate(range(lo, hi)).hi }
   }
-  const pending = positions.map((_, index) => bound(index, 0, 1))
+  const pending = positions.map((_, index) => enclose(index, 0, 1))
   let splits = 0
   for (;;) {
     const worst = pending.reduce((a, b) => a.ceiling >= b.ceiling ? a : b)
     // When frequency variation dominates, the outer search should refine it.
     const variation = joint ? worst.sample.hi - worst.sample.lo : 0n
-    if ((worst.ceiling - floor - variation) * scale <= floor * tolerance || splits === maxSplits)
-      return { bound: { lo: floor, hi: worst.ceiling }, splits, witness, pending }
-    pending.splice(pending.indexOf(worst), 1, bound(worst.index, worst.lo, worst.middle),
-      bound(worst.index, worst.middle, worst.hi))
+    const bound = { lo: floor, hi: worst.ceiling }
+    if ((worst.ceiling - floor - variation) * scale <= floor * tolerance || splits === maxSplits || dominated?.(bound))
+      return { bound, splits, witness, pending }
+    pending.splice(pending.indexOf(worst), 1, enclose(worst.index, worst.lo, worst.middle),
+      enclose(worst.index, worst.middle, worst.hi))
     splits += 1
   }
 }

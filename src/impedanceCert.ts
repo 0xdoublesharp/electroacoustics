@@ -4,6 +4,7 @@ import { distributedPort } from './ductBounds.js'
 import { dyadicIntervals as math, outwardBinary64, type DyadicInterval as Box } from './dyadicInterval.js'
 import type { DriverMeasurementCondition, EnclosureFitParameter, ImpedanceFitStatus, ImpedanceSample } from './impedance.js'
 import { IntervalRangeError } from './interval.js'
+import { coilBranch, coilBranchKeys, type CoilBranchKey } from './voiceCoil.js'
 
 type Bound = { lower: number; upper: number }
 
@@ -27,6 +28,7 @@ export interface ImpedanceFitCertificate {
 }
 
 export type FitRange = { min: number; max: number }
+export type EnclosureFitRange = FitRange & { parameter: EnclosureFitParameter }
 type Dual = { val: Box; der: Box[] }
 type Phasor = { re: Dual; im: Dual }
 type Sweeps = { samples: readonly ImpedanceSample[]; at(frequency: number): Phasor }[]
@@ -35,7 +37,7 @@ const { exact, maximum, minus, one, pi, plus, quotient, root, square, times, zer
 const two = exact(2)
 const neg = (a: Box) => minus(zero, a)
 const absolute = (a: Box) => maximum([zero, a, neg(a)])
-const midpoint = (a: Box) => roundRatio(a.lo + a.hi, 2n * one.lo)
+export const midpoint = (a: Box) => roundRatio(a.lo + a.hi, 2n * one.lo)
 const sum = (boxes: readonly Box[]) => boxes.reduce(plus, zero)
 const dot = (a: readonly Box[], b: readonly Box[]) => sum(a.map((x, i) => times(x, b[i]!)))
 
@@ -97,9 +99,22 @@ function motor(driver: DualDriver, rhoC2: Dual, math: DualMath) {
     resistance: div(omegaMass, driver.qms), bl2: div(mul(omegaMass, driver.reOhms), driver.qes) }
 }
 
+/** Series coil impedance plus the optional parallel branch. */
+function coil(driver: DualDriver, math: DualMath) {
+  const { add, addComplex, div, lift, mul, norm, one, sqrt, zero } = math
+  const branch = coilBranch(driver, { zero, one, two: lift(two), plus: add, times: mul, quotient: div, root: sqrt })
+  return (w: Dual): Phasor => {
+    const series = { re: driver.reOhms, im: mul(w, driver.leHenries) }
+    if (!branch) return series
+    const { conductance, susceptance } = branch(w)
+    const size = norm({ re: conductance, im: susceptance })
+    return addComplex(series, { re: div(conductance, size), im: div(susceptance, size) })
+  }
+}
+
 export function driverFitSweeps(initial: ThieleSmallDriver, medium: CircuitInput['medium'],
   freeAir: readonly ImpedanceSample[], perturbation: DriverMeasurementCondition, perturbed: readonly ImpedanceSample[],
-  bounds: readonly FitRange[], values: readonly number[]): Sweeps {
+  bounds: readonly FitRange[], values: readonly number[], branchKeys: readonly CoilBranchKey[] = []): Sweeps {
   const math = dualMath(values, bounds)
   const { constant, seed, add, sub, mul, div, squared, real, addComplex, divComplex, one, tau } = math
   const driver: DualDriver = {
@@ -107,6 +122,13 @@ export function driverFitSweeps(initial: ThieleSmallDriver, medium: CircuitInput
     qms: seed(values[3]!, 3), reOhms: seed(values[4]!, 4), leHenries: seed(values[5]!, 5),
     sdM2: constant(initial.sdM2),
   }
+  // Fitted branch elements follow the six standard parameters.
+  for (const key of coilBranchKeys) {
+    const i = branchKeys.indexOf(key)
+    if (i >= 0) driver[key] = seed(values[6 + i]!, 6 + i)
+    else if (initial[key] !== undefined) driver[key] = constant(initial[key])
+  }
+  const electrical = coil(driver, math)
   const rhoC2 = mul(constant(medium.densityKgM3), squared(constant(medium.soundSpeedMps)))
   const { stiffness, mass, resistance, bl2 } = motor(driver, rhoC2, math)
   const at = (condition: DriverMeasurementCondition) => {
@@ -115,7 +137,7 @@ export function driverFitSweeps(initial: ThieleSmallDriver, medium: CircuitInput
       ? mul(stiffness, add(one, div(driver.vasM3, constant(condition.volumeM3)))) : stiffness
     return (frequency: number) => {
       const w = mul(tau, constant(frequency))
-      return addComplex({ re: driver.reOhms, im: mul(w, driver.leHenries) },
+      return addComplex(electrical(w),
         divComplex(real(bl2), { re: resistance, im: sub(mul(w, testMass), div(testStiffness, w)) }))
     }
   }
@@ -123,7 +145,8 @@ export function driverFitSweeps(initial: ThieleSmallDriver, medium: CircuitInput
 }
 
 export function enclosureFitSweeps(input: CircuitInput, samples: readonly ImpedanceSample[],
-  keys: readonly EnclosureFitParameter[], bounds: readonly FitRange[], values: readonly number[]): Sweeps {
+  keys: readonly EnclosureFitParameter[], bounds: readonly FitRange[], values: readonly number[],
+  released = false): Sweeps {
   const math = dualMath(values, bounds)
   const { constant, seed, lift, add, sub, mul, div, squared, sqrt, real, addComplex, mulComplex,
     divComplex, one, zero, tau } = math
@@ -137,6 +160,9 @@ export function enclosureFitSweeps(input: CircuitInput, samples: readonly Impeda
     qms: constant(input.driver.qms), reOhms: constant(input.driver.reOhms),
     leHenries: constant(input.driver.leHenries), sdM2: constant(input.driver.sdM2),
   }
+  for (const key of coilBranchKeys)
+    if (input.driver[key] !== undefined) driver[key] = constant(input.driver[key])
+  const electrical = coil(driver, math)
   const count = constant(input.quantity ?? 1)
   const wiring = div(squared(constant(input.seriesDrivers ?? 1)), count)
   const rho = constant(medium.densityKgM3)
@@ -147,7 +173,7 @@ export function enclosureFitSweeps(input: CircuitInput, samples: readonly Impeda
   const coupling = mul(count, area)
   // A fitted parameter can change the port resistance. Geometry and the
   // transfer matrix are constant with respect to every supported coordinate.
-  const duct = port?.ductPath && distributedPort(port.ductPath, medium.soundSpeedMps, medium.densityKgM3)
+  const duct = port?.ductPath && distributedPort(port.ductPath, medium.soundSpeedMps, medium.densityKgM3, released)
   const portMass = duct ? lift(duct.mass) : port
     ? div(mul(rho, parameter('effectiveLengthM', port.effectiveLengthM!)), constant(port.areaM2!)) : zero
   const radiatorMass = radiator ? parameter('radiatorMassKg', radiator.movingMassKg) : zero
@@ -180,8 +206,7 @@ export function enclosureFitSweeps(input: CircuitInput, samples: readonly Impeda
     }
     const mechanical = addComplex(mulComplex({ re: resistance, im: sub(mul(w, mass), div(stiffness, w)) },
       admittance), mulComplex(real(coupling), branch))
-    const electrical = { re: driver.reOhms, im: mul(w, driver.leHenries) }
-    return mulComplex(real(wiring), addComplex(electrical, divComplex(mulComplex(real(bl2), admittance), mechanical)))
+    return mulComplex(real(wiring), addComplex(electrical(w), divComplex(mulComplex(real(bl2), admittance), mechanical)))
   } }]
 }
 
@@ -225,10 +250,17 @@ export function evaluateImpedanceFit(sweeps: Sweeps, bounds: readonly FitRange[]
     if (values[i] === bounds[i]!.max) return maximum([zero, gradient])
     return absolute(gradient)
   })
-  const gram = columns.map((a, row) => columns.map((b, col) => row === col ? sum(a.map(square)) : dot(a, b)))
+  const gram: Box[][] = columns.map(() => new Array<Box>(columns.length))
+  for (let row = 0; row < columns.length; row++) {
+    for (let col = 0; col <= row; col++) {
+      const entry = row === col ? sum(columns[row]!.map(square)) : dot(columns[row]!, columns[col]!)
+      gram[row]![col] = entry
+      gram[col]![row] = entry
+    }
+  }
   const floor = Math.max(residuals.length * 1e-14, midpoint(maximum(gram.map((row, i) => row[i]!))) * 1e-12)
   const shifted = gram.map((row, i) => row.map((entry, j) => i === j ? minus(entry, exact(floor)) : entry))
-  return { rms, projected: maximum(projected), columns, floor, shifted,
+  return { rms, projected: maximum(projected), errors, columns, floor, shifted,
     active: values.some((value, i) => value === bounds[i]!.min || value === bounds[i]!.max) }
 }
 

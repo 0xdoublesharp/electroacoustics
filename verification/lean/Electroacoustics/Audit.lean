@@ -15,6 +15,7 @@ import all Electroacoustics.Interval
 import all Electroacoustics.Numerics
 import all Electroacoustics.Operating
 import all Electroacoustics.Radiator
+import all Electroacoustics.Rounding
 import all Electroacoustics.Summaries
 import all Electroacoustics.Transcendentals
 import Lean.Elab.Command

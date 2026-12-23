@@ -1,7 +1,8 @@
 import { expect, it } from 'vitest'
 import { div, reciprocal, type Complex } from './complex.js'
 import { pressureSplDb } from './pressure.js'
-import { binary64Intervals } from './interval.js'
+import { binary64Intervals, enclosedOr } from './interval.js'
+import { divideBy, dyadicIntervals, type DyadicInterval } from './dyadicInterval.js'
 import { createCircuit, type CircuitInput } from './circuit.js'
 import { sealedAlignment } from './alignment.js'
 import {
@@ -109,8 +110,107 @@ it('rounds exact complex quotients to nearest-even across the binary64 range', (
     const exact = exactQuotient(a, tinyDivisor)
     expect(exact.some((part) => ratioCompare(part, overflowThreshold) >= 0n)).toBe(true)
     expect(() => div(a, tinyDivisor)).toThrow(RangeError)
+    for (const invalid of [null, '1', true, [1], undefined] as unknown as number[])
+      expect(() => div({ re: invalid, im: 2 }, { re: 3, im: 4 })).toThrow(RangeError)
   }
   expect(() => reciprocal(tinyDivisor)).toThrow(RangeError)
+})
+
+it('rounds ordinary phasor quotients exactly, including cancellation and halfway cases', () => {
+  // A fixed linear congruential sequence keeps failures reproducible.
+  let state = 20261221
+  const random = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32
+  const real = (exponents: number) =>
+    (random() < 0.5 ? -1 : 1) * (1 + random() + random() * 2 ** -32) * 2 ** Math.floor((random() - 0.5) * exponents)
+  const check = (a: Complex, b: Complex) => {
+    const exact = exactQuotient(a, b)
+    const actual = div(a, b)
+    expectNearest(actual.re, exact[0])
+    expectNearest(actual.im, exact[1])
+  }
+  for (let i = 0; i < 2000; i++) {
+    const exponents = [2, 40, 198, 230][i % 4]!
+    const a = { re: real(exponents), im: real(exponents) }
+    const b = { re: real(exponents), im: i % 7 === 0 ? 0 : real(exponents) }
+    check(a, b)
+    // The products in one component nearly or exactly cancel.
+    check({ re: -b.im * (1 + random() * 2 ** -40), im: b.re }, b)
+    check(b, b)
+    // An odd 54-bit integer over a power of two lies halfway between neighbors.
+    const odd = 2 * Math.floor(random() * 2 ** 20) + 1
+    check({ re: 2 ** 53 - odd, im: odd }, { re: 2 ** (i % 60), im: 0 })
+    const third = { re: 3 * odd, im: 0 }
+    check({ re: (2 ** 50 + odd) * 3, im: odd }, third)
+  }
+  // The rounded products cancel although their exact sum does not.
+  const x = 1 + 2 ** -30
+  check({ re: x, im: -(x * x) }, { re: x, im: 1 })
+})
+
+it('rounds quotients that lie closest to a midpoint between adjacent numbers', () => {
+  // For odd D and delta, solve m D = delta modulo 2^54. Then N / D differs from
+  // the midpoint m / 2^54 by only delta / (D 2^54), far below random spacing.
+  const modulus = 1n << 54n
+  let checked = 0
+  for (let i = 0n; i < 400n; i++) {
+    const divisor = (1n << 52n) + (i * 7_919_191_919_191n % (1n << 52n) | 1n)
+    let inverse = divisor
+    for (let n = 0; n < 6; n++) inverse = BigInt.asUintN(54, inverse * (2n - divisor * inverse))
+    for (const size of [1n, 3n, 9n, 65n, 1025n, 8193n]) {
+      for (const delta of [size, -size]) {
+        const midpoint = BigInt.asUintN(54, delta * inverse)
+        if (midpoint < modulus / 2n) continue
+        const numerator = Number((midpoint * divisor - delta) / modulus)
+        const b = { re: Number(divisor), im: 0 }
+        for (const a of [{ re: numerator, im: 3 }, { re: -3, im: numerator }]) {
+          const exact = exactQuotient(a, b)
+          const actual = div(a, b)
+          expectNearest(actual.re, exact[0])
+          expectNearest(actual.im, exact[1])
+        }
+        checked += 1
+      }
+    }
+  }
+  expect(checked).toBeGreaterThan(1000)
+})
+
+it('steps binary64 interval endpoints to the adjacent number at every scale', () => {
+  const { exact, plus, zero } = binary64Intervals
+  for (let exponent = -1074; exponent <= 1023; exponent++) {
+    for (const significand of [1, 1 + Number.EPSILON, 1.5, 2 - Number.EPSILON]) {
+      const value = 2 ** exponent * significand
+      for (const x of [value, -value]) {
+        const { lo, hi } = enclosedOr(() => plus(exact(x), zero), { lo: NaN, hi: NaN })
+        if (Math.abs(x) === Number.MAX_VALUE) {
+          expect(hi).toBeNaN()
+          continue
+        }
+        const away = fromBits(bits(x) + 1n)
+        const toward = fromBits(bits(x) - 1n)
+        expect(lo).toBe(x > 0 ? toward : away)
+        expect(hi).toBe(x > 0 ? away : toward)
+      }
+    }
+  }
+  for (const x of [Infinity, -Infinity, NaN])
+    expect(enclosedOr(() => plus(exact(x), zero), null)).toBeNull()
+})
+
+it('selects the extreme dyadic products for every sign and divides by shared constants', () => {
+  const math = dyadicIntervals
+  const floorShift = (x: bigint) => x >> 160n
+  const boxes: DyadicInterval[] = [[-3.1, -2.7], [-1.3, 0], [-0.7, 0.9], [0, 0], [0, 1.1], [1 / 3, 5.2]]
+    .map(([lo, hi]) => ({ lo: math.exact(lo!).lo, hi: math.exact(hi!).hi }))
+  for (const a of boxes) {
+    for (const b of boxes) {
+      const products = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi]
+      const least = products.reduce((p, q) => p < q ? p : q)
+      const greatest = products.reduce((p, q) => p > q ? p : q)
+      expect(math.times(a, b)).toEqual({ lo: floorShift(least), hi: -floorShift(-greatest) })
+    }
+    for (const divisor of [2, 3, 25 * 24]) expect(divideBy(divisor)(a)).toEqual(math.quotient(a, math.exact(divisor)))
+  }
 })
 
 // 320-bit fixed point for ordinary-scale reference calculations, with π from

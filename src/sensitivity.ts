@@ -1,5 +1,6 @@
 import type { CircuitInput, CircuitPoint } from './circuit.js'
 import { logFrequencies } from './sampling.js'
+import { snapshotCircuit } from './snapshot.js'
 import { prepareSweep } from './sweep.js'
 
 export type SensitivityParameter =
@@ -11,6 +12,9 @@ export type SensitivityParameter =
   | 'driver.reOhms'
   | 'driver.leHenries'
   | 'driver.sdM2'
+  | 'driver.l2Henries'
+  | 'driver.r2Ohms'
+  | 'driver.k2SemiHenries'
   | 'leakageQuality'
   | 'absorptionQuality'
   | 'port.areaM2'
@@ -35,6 +39,9 @@ const parameters: readonly string[] = [
   'driver.reOhms',
   'driver.leHenries',
   'driver.sdM2',
+  'driver.l2Henries',
+  'driver.r2Ohms',
+  'driver.k2SemiHenries',
   'leakageQuality',
   'absorptionQuality',
   'port.areaM2',
@@ -54,30 +61,25 @@ function withParameter(
     (parameter === 'driver.leHenries' ? value < 0 : value <= 0)
   )
     throw new RangeError('Scenario parameter or value is invalid')
-  const copy = { ...input, driver: { ...input.driver } }
+  const copy = snapshotCircuit(input)
   if (parameter.startsWith('driver.')) {
-    copy.driver[parameter.slice(7) as keyof CircuitInput['driver']] = value
+    const key = parameter.slice(7) as keyof CircuitInput['driver']
+    if (copy.driver[key] === undefined)
+      throw new RangeError('Coil scenario requires that element in the driver')
+    copy.driver[key] = value
   } else if (parameter.startsWith('port.')) {
-    if (!input.port)
+    const { port } = copy
+    if (!port)
       throw new RangeError('Port scenario requires a vented circuit')
-    copy.port = { ...input.port }
     if (parameter === 'port.lengthScale') {
-      if (copy.port.effectiveLengthM !== undefined)
-        copy.port.effectiveLengthM *= value
-      if (input.port.ductPath)
-        copy.port.ductPath = {
-          ...input.port.ductPath,
-          sections: input.port.ductPath.sections.map((section) => ({
-            ...section,
-            lengthMeters: section.lengthMeters * value,
-          })),
-        }
+      if (port.effectiveLengthM !== undefined) port.effectiveLengthM *= value
+      for (const section of port.ductPath?.sections ?? []) section.lengthMeters *= value
     } else {
-      if (input.port.ductPath && parameter !== 'port.quality')
+      if (port.ductPath && parameter !== 'port.quality')
         throw new RangeError(
           'Distributed port scenarios use port.lengthScale; lumped area/length would be ignored',
         )
-      copy.port[
+      port[
         parameter.slice(5) as 'areaM2' | 'effectiveLengthM' | 'quality'
       ] = value
     }

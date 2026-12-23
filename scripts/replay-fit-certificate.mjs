@@ -70,6 +70,7 @@ function enclosure({ port, passiveRadiator: pr }) {
   return '.sealed'
 }
 
+const coilKeys = { l2Henries: 'l2', r2Ohms: 'r2', k2SemiHenries: 'k2' }
 const driverKeys = ['fsHz', 'vasM3', 'qes', 'qms', 'reOhms', 'leHenries']
 const enclosureKeys = {
   volumeM3: '.volume',
@@ -87,21 +88,30 @@ const statuses = {
   stalled: '.stalled',
   'iteration-limit': '.iterationLimit',
 }
-const parameterCount = driver ? driverKeys.length : parameters.length
+const fittedCoil = driver ? Object.keys(coilKeys).filter((key) => input.bounds?.[key]) : []
+const parameterCount = driver ? driverKeys.length + fittedCoil.length : parameters.length
 let leanRequest
 if (driver) {
   const { initial, bounds, freeAir, perturbed } = input
   const ranges = driverKeys.map((key) => bounds?.[key] ?? (key === 'leHenries'
     ? { min: 0, max: Math.max(initial.leHenries * 4, 0.002) }
     : { min: initial[key] / 4, max: initial[key] * 4 }))
-  leanRequest = `driverRequest ${rat(initial.sdM2)} ${medium(input.medium)}
+  ranges.push(...fittedCoil.map((key) => bounds[key]))
+  const coil = Object.entries(coilKeys).flatMap(([key, field]) => {
+    if (initial[key] === undefined) return []
+    const i = fittedCoil.indexOf(key)
+    return [`${field} := ${i < 0 ? `.fixed ${rat(initial[key])}` : `.fitted ${driverKeys.length + i}`}`]
+  })
+  leanRequest = `driverRequest (n := ${fittedCoil.length}) ${rat(initial.sdM2)} ${medium(input.medium)}
     ${condition(perturbed.condition)}
     ${sweep(freeAir)}
     ${sweep(perturbed.samples)}
-    (fun i => (${list(ranges, range)} : List Range).getD i ⟨0, 0⟩) ${rat(input.tolerance ?? 1e-9)}`
+    (fun i => (${list(ranges, range)} : List Range).getD i ⟨0, 0⟩) ${rat(input.tolerance ?? 1e-9)}
+    { ${coil.join(', ')} }`
 } else {
   const d = input.driver
-  const leanInput = `⟨${tuple(...driverKeys.map((key) => d[key]), d.sdM2)}, ${medium(input.medium)},
+  const coil = Object.keys(coilKeys).map((key) => d[key] === undefined ? 'none' : `some ${rat(d[key])}`)
+  const leanInput = `⟨⟨${[...driverKeys, 'sdM2'].map((key) => rat(d[key])).join(', ')}, ${coil.join(', ')}⟩, ${medium(input.medium)},
       ${rat(input.volumeM3)}, ${rat(input.quantity ?? 1)}, ${rat(input.seriesDrivers ?? 1)},
       ${optionalQuality(input.leakageQuality)}, ${optionalQuality(input.absorptionQuality)},
       ${enclosure(input)}⟩`

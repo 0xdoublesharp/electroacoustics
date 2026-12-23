@@ -1,5 +1,6 @@
 import Electroacoustics.BandCertificate
 import Electroacoustics.DuctInterval
+import Electroacoustics.Filters
 import Electroacoustics.Transcendentals
 import LeanCert.Engine.IntervalEvalDyadic
 import Lean.Elab.Command
@@ -57,6 +58,53 @@ def biquadMagnitude (stage : Biquad) (phase : Expr) : Expr :=
       |stage.a2| < 1 ∧ |stage.a1| < 1 + stage.a2 then 1
   else .sqrt (sq nr + sq ni) / .sqrt (sq dr + sq di)
 
+/-- The magnitude quotient without the shortcut for identical polynomials. -/
+def biquadQuotient (stage : Biquad) (phase : Expr) : Expr :=
+  let versine : Expr := 2 * sq (.sin phase)
+  let sine : Expr := 2 * .sin phase * .cos phase
+  let bsum := q (stage.b0 + stage.b2)
+  let asum := q (1 + stage.a2)
+  let nr := q stage.b1 + bsum - bsum * versine
+  let ni := q (stage.b0 - stage.b2) * sine
+  let dr := q stage.a1 + asum - asum * versine
+  let di := q (1 - stage.a2) * sine
+  .sqrt (sq nr + sq ni) / .sqrt (sq dr + sq di)
+
+/-- The shortcut in `biquadMagnitude` is exact at every real frequency. -/
+theorem biquadMagnitude_eq_quotient (stage : Biquad) (phase : Expr) (values : ℕ → ℝ) :
+    (biquadMagnitude stage phase).eval values = (biquadQuotient stage phase).eval values := by
+  unfold biquadMagnitude biquadQuotient
+  dsimp only
+  split
+  next unity =>
+    obtain ⟨h0, h1, h2, small, edge⟩ := unity
+    set s := Real.sin (phase.eval values) with hs
+    set c := Real.cos (phase.eval values) with hc
+    have circle : s ^ 2 + c ^ 2 = 1 := Real.sin_sq_add_cos_sq _
+    have stable : Filters.StableCoefficients (stage.a1 : ℝ) (stage.a2 : ℝ) :=
+      ⟨by exact_mod_cast small, by exact_mod_cast edge⟩
+    have unit : (1 - 2 * s ^ 2) ^ 2 + (2 * s * c) ^ 2 = 1 := by
+      have : c ^ 2 = 1 - s ^ 2 := by linarith
+      rw [mul_pow, this]; ring
+    have nonzero := Filters.centered_denominator_ne_zero stable unit
+    rw [h0, h1, h2]
+    refine Eq.trans ?_ (mul_inv_cancel₀ (Real.sqrt_pos.mpr ?_).ne').symm
+    · change (((1 : ℕ) : ℚ) : ℝ) = 1
+      norm_num
+    · have := Complex.normSq_pos.mpr nonzero
+      rw [Complex.normSq_apply] at this
+      convert this using 1
+      change ((stage.a1 : ℝ) + ((1 + stage.a2 : ℚ) : ℝ) +
+          -(((1 + stage.a2 : ℚ) : ℝ) * ((((2 : ℕ) : ℚ) : ℝ) * (s * s)))) *
+          ((stage.a1 : ℝ) + ((1 + stage.a2 : ℚ) : ℝ) +
+            -(((1 + stage.a2 : ℚ) : ℝ) * ((((2 : ℕ) : ℚ) : ℝ) * (s * s)))) +
+          ((1 - stage.a2 : ℚ) : ℝ) * ((((2 : ℕ) : ℚ) : ℝ) * s * c) *
+            (((1 - stage.a2 : ℚ) : ℝ) * ((((2 : ℕ) : ℚ) : ℝ) * s * c)) = _
+      simp only [Filters.centered]
+      push_cast
+      ring
+  next => rfl
+
 def filterGain (dsp : Dsp) : Expr :=
   let level : Expr := if dsp.gainDb = 0 then 1 else .exp (q (dsp.gainDb / 20) * .log 10)
   let hp : Expr := match dsp.highpass with
@@ -77,6 +125,11 @@ structure Driver where
   re : ℚ
   le : ℚ
   sd : ℚ
+  /-- Parallel elements in series with `le`: inductance, resistance, and the
+      semi-inductance factor `K` of `K√(jω)`. -/
+  l2 : Option ℚ := none
+  r2 : Option ℚ := none
+  k2 : Option ℚ := none
 
 inductive Cavity where
   | sealed
@@ -113,6 +166,19 @@ def Phasor.add (a b : Phasor) : Phasor := ⟨a.re + b.re, a.im + b.im⟩
 def Phasor.mul (a b : Phasor) : Phasor :=
   ⟨a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re⟩
 def Phasor.magnitude (a : Phasor) : Expr := .sqrt (sq a.re + sq a.im)
+
+/-- Coil impedance. The optional branch has admittance `G - jB`, where the
+    semi-inductance contributes `1 / (K√(2ω))` to both `G` and `B`. -/
+def coilImpedance (d : Driver) (omega : Expr) : Phasor :=
+  let series : Phasor := ⟨q d.re, omega * q d.le⟩
+  match d.l2, d.r2, d.k2 with
+  | none, none, none => series
+  | l2, r2, k2 =>
+    let semi : Expr := k2.elim 0 fun k => 1 / (q k * .sqrt (2 * omega))
+    let conductance := r2.elim 0 (fun r => 1 / q r) + semi
+    let susceptance := l2.elim 0 (fun l => 1 / (omega * q l)) + semi
+    let norm := sq conductance + sq susceptance
+    series.add ⟨conductance / norm, susceptance / norm⟩
 
 structure Response where
   excursion : Expr
@@ -182,7 +248,7 @@ def response (input : Circuit) : Response := Id.run do
     | _ => base
   let mech := (Phasor.mul ⟨resistance, omega * mass - 1 / (omega * compliance)⟩ admittance).add
     ((Phasor.ofReal coupling).mul branch)
-  let denom := ((Phasor.mul ⟨re, omega * q d.le⟩ mech).add
+  let denom := (((coilImpedance d omega).mul mech).add
     ((Phasor.ofReal blSquared).mul admittance)).magnitude
   let peak := Expr.sqrt 2
   let cone := peak * motorDrive * admittance.magnitude / (denom * omega)
@@ -638,7 +704,7 @@ end Electroacoustics.BandModel
 
 open Lean Electroacoustics.BandModel in
 run_cmd do
-  let theorems := #[``evaluate_sound, ``envelope_sound, ``tighten_sound, ``logTen_sound, ``evaluateInputs_sound,
+  let theorems := #[``biquadMagnitude_eq_quotient, ``evaluate_sound, ``envelope_sound, ``tighten_sound, ``logTen_sound, ``evaluateInputs_sound,
     ``evalTrig_sound, ``envelopeWith_sound, ``evalDuctPeak_sound, ``evalDuctInputs_sound,
     ``exactEnvelopeWith_frequency, ``modelEnvelope_sound,
     ``replayEnvelope_sound, ``checkModel_of_checks, ``checkModel_sound,

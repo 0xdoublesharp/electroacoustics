@@ -103,8 +103,13 @@ theorem duct_log_remainder {x : ℝ} (hx : |x| ≤ 1 / 2) :
         (pow_le_pow_left₀ (abs_nonneg _) hx _) (by norm_num) denominator
     _ ≤ _ := by norm_num
 
-theorem log_two_bracket : (0.6931471803 : ℝ) < Real.log 2 ∧ Real.log 2 < 0.6931471808 :=
-  ⟨Real.log_two_gt_d9, Real.log_two_lt_d9⟩
+/-- The atanh series at `1/3` gives log 2 to within two units in the last binary64 place. -/
+theorem log_two_tight :
+    (0.6931471805599453 : ℝ) < Real.log 2 ∧ Real.log 2 < 0.69314718055994532 := by
+  have h := abs_le.mp (duct_log_remainder (x := 1 / 3) (by norm_num [abs_of_pos]))
+  rw [show ((1 + 1 / 3 : ℝ) / (1 - 1 / 3)) = 2 by norm_num] at h
+  norm_num [sum_range_succ] at h
+  constructor <;> linarith [h.1, h.2]
 
 theorem exp_halving_squaring (x : ℝ) (k : ℕ) :
     Real.exp x = Real.exp (x / (2 : ℝ) ^ k) ^ ((2 : ℕ) ^ k) := by

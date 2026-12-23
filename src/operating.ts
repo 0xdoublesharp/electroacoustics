@@ -1,6 +1,7 @@
 import { composeFilters, type FilterChain } from './filters.js'
 import { magnitude } from './complex.js'
 import type { CircuitInput, CircuitPoint } from './circuit.js'
+import { designedFilter } from './snapshot.js'
 
 export interface OperatingPoint {
   frequency: number
@@ -291,6 +292,7 @@ export function analyzeFilteredVoltageLimit(
       'At least one finite operating constraint is required.',
     )
 
+  const filter = options.filter && designedFilter(options.filter)
   const referenceExcursion = maximum()
   const referencePortMach = maximum()
   const referenceCoilLoss = maximum()
@@ -299,10 +301,16 @@ export function analyzeFilteredVoltageLimit(
     'port-mach': null,
     'thermal-proxy': null,
   }
+  const gains: Record<VoltageLimitingFactor, number> = {
+    excursion: 0,
+    'port-mach': 0,
+    'thermal-proxy': 0,
+  }
   const consider = (
     factor: VoltageLimitingFactor,
     voltage: number,
     point: OperatingPoint,
+    gain: number,
   ) => {
     if (!positive(voltage))
       throw new RangeError(
@@ -311,11 +319,12 @@ export function analyzeFilteredVoltageLimit(
     const current = candidates[factor]
     if (!current || voltage < current.value) {
       candidates[factor] = { value: voltage, frequency: point.frequency }
+      gains[factor] = gain
     }
   }
 
   for (const point of source.points) {
-    const transfer = composeFilters(point.frequency, options.filter)
+    const transfer = composeFilters(point.frequency, filter)
     const gain = Math.hypot(transfer.re, transfer.im)
     const excursion = point.coneExcursionMeters * gain
     const mach = point.portMach * gain
@@ -331,7 +340,7 @@ export function analyzeFilteredVoltageLimit(
     // Bound I²R directly so rounding the reference power to zero cannot remove
     // an active thermal constraint.
     visitSpeakerLimits(source, point, referenceAmplifierVoltage, gain, maxPortMach,
-      (factor, voltage) => consider(factor, voltage, point))
+      (factor, voltage) => consider(factor, voltage, point, gain))
   }
   const selected = Object.entries(candidates)
     .filter(
@@ -346,11 +355,7 @@ export function analyzeFilteredVoltageLimit(
     throw new RangeError(
       'Operating constraints do not produce a finite voltage limit.',
     )
-  const limitingTransfer = composeFilters(
-    limitingPoint.frequency,
-    options.filter,
-  )
-  const limitingGain = Math.hypot(limitingTransfer.re, limitingTransfer.im)
+  const limitingGain = gains[selected[0]]
   return {
     safeAmplifierVoltage: selected[1].value,
     limitingFactor: selected[0],
@@ -408,6 +413,7 @@ export function analyzeOutputLimit(source: OperatingSource, options: Readonly<Ou
     maxRadiatorExcursionPeakM, driveVoltageRms].some((value) => value !== undefined && !positive(value)))
     throw new RangeError('Output analysis requires positive, finite limits and voltages')
 
+  const filter = options.filter && designedFilter(options.filter)
   let bandInputLimit: OperatingMaximum | null = null
   const points = source.points.map((point) => {
     let maxTerminalVoltageRms = Infinity
@@ -429,7 +435,7 @@ export function analyzeOutputLimit(source: OperatingSource, options: Readonly<Ou
       if (travel > 0) consider('radiator-excursion', linearVoltageLimit(maxRadiatorExcursionPeakM, travel, reference, 1))
     }
 
-    const gain = magnitude(composeFilters(point.frequency, options.filter))
+    const gain = magnitude(composeFilters(point.frequency, filter))
     const terminal = limitingFactor === null ? null : maxTerminalVoltageRms
     const inputLimit = terminal === null || gain === 0 ? null : terminal / gain
     if (inputLimit !== null && !positive(inputLimit)) throw new RangeError('DSP input limit exceeds the supported numeric range')

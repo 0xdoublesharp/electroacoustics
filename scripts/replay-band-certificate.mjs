@@ -90,7 +90,8 @@ set_option maxRecDepth 30000
 set_option maxHeartbeats 5000000
 
 def replayCircuit : Circuit where
-  driver := ⟨${[d.fsHz, d.vasM3, d.qes, d.qms, d.reOhms, d.leHenries, d.sdM2].map(rat).join(', ')}⟩
+  driver := ⟨${[d.fsHz, d.vasM3, d.qes, d.qms, d.reOhms, d.leHenries, d.sdM2].map(rat).join(', ')},
+    ${[d.l2Henries, d.r2Ohms, d.k2SemiHenries].map(optional).join(', ')}⟩
   volume := ${rat(input.volumeM3)}
   density := ${rat(densityKgM3)}
   soundSpeed := ${rat(soundSpeedMps)}

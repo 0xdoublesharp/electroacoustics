@@ -162,7 +162,7 @@ it('rejects ambiguous loss fits and enforces bounds, geometry, and iteration bud
   const samples = frequencies.map((frequency) => ({ frequency, impedanceOhms: at(frequency).impedanceOhms }))
   const initial = { ...circuitFixture, leakageQuality: 7 }
   const bounds = { parameter: 'leakageQuality' as const, min: 2, max: 30 }
-  const options = { maxIterations: 1 }
+  const options = { maxIterations: 1, maxRefinementSteps: 0 }
   const short = api.fitEnclosureImpedance(initial, samples, [bounds], options)
   const shortCertificate = jsonCertificate(short.certificate)
   expect(short.converged).toBe(false)
@@ -326,7 +326,7 @@ it('distinguishes a noisy local fit from a stopped step with a nonzero gradient'
   expect(fit.input.leakageQuality).toBeCloseTo(15, 0)
   const stationary = jsonCertificate(fit.certificate)
   expect(api.verifyEnclosureImpedanceFitCertificate(initial, samples, bounds, stationary)).toBe(true)
-  const options = { normalizedStepTolerance: 0.5 }
+  const options = { normalizedStepTolerance: 0.5, maxRefinementSteps: 0 }
   const stalled = api.fitEnclosureImpedance(initial, samples, bounds, options)
   expect(stalled.status).toBe('stalled')
   expect(stalled.converged).toBe(false)
@@ -427,6 +427,97 @@ it('certifies distributed-duct loss and volume with finite absorption and series
   expect(api.verifyEnclosureImpedanceFitCertificate(initial, samples, bounds, jsonCertificate(fit.certificate))).toBe(true)
 })
 
+it('refines a noisy fit that finite-difference steps leave short of the gradient tolerance', () => {
+  const { driver, medium } = circuitFixture
+  const noisy = (measured: api.DriverMeasurementCondition | undefined, a: number, b: number, amplitude: number) => {
+    const at = api.createDriverImpedance({ ...driver, leHenries: 7e-4 }, medium, measured)
+    return Array.from({ length: 24 }, (_, i) => {
+      const frequency = 8 * 2 ** (i / 4.5)
+      const { re, im } = at(frequency)
+      return { frequency, impedanceOhms: { re: re + amplitude * Math.sin(i * a), im: im + amplitude * Math.cos(i * b) } }
+    })
+  }
+  for (const [a, b] of [[2.3, 0.9], [0.7, 3.1], [1.7, 1.1], [1.3, 2.9], [2.9, 0.3], [0.4, 1.9]] as const) {
+    for (const amplitude of [0.2, 0.3, 0.4]) {
+      const request = { initial: { ...driver, leHenries: 7e-4, fsHz: 28, vasM3: 0.1, qms: 6.5 }, medium,
+        freeAir: noisy(undefined, a, b, amplitude), perturbed: { condition, samples: noisy(condition, b, a, amplitude) } }
+      const fit = api.fitDriverImpedance(request)
+      expect(fit).toMatchObject({ status: 'stationary', converged: true })
+      expect(fit.projectedGradient).toBeLessThanOrEqual(1e-9)
+      expect(api.verifyDriverImpedanceFitCertificate(request, jsonCertificate(fit.certificate))).toBe(true)
+    }
+  }
+})
+
+it('finishes a noisy fit with a parameter held at its bound', () => {
+  const { driver, medium } = circuitFixture
+  const bounds = { qms: { min: 4, max: 7.5 } }
+  const samples = (measured?: api.DriverMeasurementCondition) => frequencies.map((frequency, i) => {
+    const { re, im } = api.createDriverImpedance(driver, medium, measured)(frequency)
+    return { frequency, impedanceOhms: { re: re + 0.2 * Math.sin(1.7 * i), im: im + 0.2 * Math.cos(1.1 * i) } }
+  })
+  const request = { initial: { ...driver, fsHz: 28, vasM3: 0.1, qms: 6.5 }, medium, bounds,
+    freeAir: samples(), perturbed: { condition, samples: samples(condition) } }
+  const fit = api.fitDriverImpedance(request)
+  expect(fit.status).toBe('bound-constrained')
+  expect(fit.driver.qms).toBe(7.5)
+  expect(fit.activeBounds).toContainEqual({ parameter: 'qms', bound: 'max' })
+  expect(fit.projectedGradient).toBeLessThanOrEqual(1e-9)
+  expect(api.verifyDriverImpedanceFitCertificate(request, jsonCertificate(fit.certificate))).toBe(true)
+
+  // Explicit defaults behave like omitted ones.
+  const { certificate, ...result } = fit
+  expect(certificate).toBeDefined()
+  expect(fit.refinementSteps).toBeGreaterThan(0)
+  const defaults = { maxIterations: 100, tolerance: 1e-9, normalizedStepTolerance: 1e-9, maxRefinementSteps: 12 }
+  expect(api.fitDriverImpedance({ ...request, ...defaults })).toMatchObject(result)
+  const unrefined = { ...request, maxRefinementSteps: 0 }
+  const search = api.fitDriverImpedance(unrefined)
+  expect(search).toMatchObject({ status: 'iteration-limit', refinementSteps: 0, iterations: fit.iterations })
+  expect(api.verifyDriverImpedanceFitCertificate(unrefined, jsonCertificate(search.certificate))).toBe(true)
+  for (const maxRefinementSteps of [-1, 1.5, 101, NaN, null!])
+    expect(() => api.fitDriverImpedance({ ...request, maxRefinementSteps })).toThrow('budget')
+})
+
+it('keeps the replayable search endpoint when measurements contradict the model', () => {
+  const input = { ...circuitFixture, leakageQuality: 15 }
+  const samples = [25, 40, 70].map((frequency, i) => ({ frequency, impedanceOhms: [1, 50, 1][i]! }))
+  const bounds = [{ parameter: 'volumeM3' as const, min: 0.01, max: 0.5 }]
+  const fit = api.fitEnclosureImpedance(input, samples, bounds)
+  expect(fit).toMatchObject({ status: 'stalled', converged: false })
+  expect(api.verifyEnclosureImpedanceFitCertificate(input, samples, bounds, jsonCertificate(fit.certificate))).toBe(true)
+})
+
+it('replays released fit certificates for exponential ducts', () => {
+  // The floors come from v0.2.1, which enclosed exponential sections less tightly.
+  const input: api.CircuitInput = { ...circuitFixture, leakageQuality: 15, absorptionQuality: 30,
+    driver: { ...circuitFixture.driver, leHenries: 7e-4 },
+    port: { quality: 8, ductPath: { count: 1, inletCorrectionMeters: 0.02, outletCorrectionMeters: 0.023, sections: [
+      { lengthMeters: 0.01, inletAreaSquareMeters: 0.02, outletAreaSquareMeters: 0.002, profile: 'exponential' },
+      { lengthMeters: 0.1, inletAreaSquareMeters: 0.002, outletAreaSquareMeters: 0.002, profile: 'straight' },
+    ] } } }
+  const bounds = [{ min: 4, max: 20 }, { min: 0.04, max: 0.09 }]
+  const samples = [22, 31, 37, 61].map((frequency) => ({ frequency, impedanceOhms: 10 }))
+  const keys = ['portQuality', 'volumeM3'] as const
+  const values = [8, 0.07]
+  const released = exactFit.evaluateImpedanceFit(
+    exactFit.enclosureFitSweeps(input, samples, keys, bounds, values, true), bounds, values)
+  expect(released.floor).toBe(2.2833636928003504e-11)
+  const current = exactFit.evaluateImpedanceFit(
+    exactFit.enclosureFitSweeps(input, samples, keys, bounds, values), bounds, values)
+  expect(current.floor).not.toBe(released.floor)
+  const parameters = bounds.map((range, i) => ({ ...range, parameter: keys[i]! }))
+  const options = { tolerance: 0.99 }
+  const request = exactFit.impedanceFitRequest(input, samples, parameters, options)
+  for (const diagnostics of [released, current]) {
+    const { certificate } = exactFit.certifyImpedanceFit(diagnostics, 'enclosure', request, values, 0.99, true, 1)
+    const verify = (candidate: api.ImpedanceFitCertificate) =>
+      api.verifyEnclosureImpedanceFitCertificate(input, samples, parameters, candidate, options)
+    expect(verify(jsonCertificate(certificate))).toBe(true)
+    expect(verify({ ...certificate, sensitivityFloor: certificate.sensitivityFloor * 1.001 })).toBe(false)
+  }
+})
+
 it('certifies the weak sensitivity rank and rejects well-observed directions', () => {
   const initial = { ...circuitFixture, port: { areaM2: 0.01, effectiveLengthM: 0.3, quality: Infinity } }
   const { volumeM3 } = initial
@@ -481,7 +572,7 @@ it('encloses the RMS and an independently differentiated normalized leakage grad
   const initial = { ...circuitFixture, leakageQuality: 7 }
   const samples = enclosureSamples({ ...initial, leakageQuality: 15 }, [25, 43, 72])
   const bounds = [{ parameter: 'leakageQuality' as const, min: 2, max: 30 }]
-  const options = { normalizedStepTolerance: 0.99 }
+  const options = { normalizedStepTolerance: 0.99, maxRefinementSteps: 0 }
   const fit = api.fitEnclosureImpedance(initial, samples, bounds, options)
   const certificate = jsonCertificate(fit.certificate)
   expect(fit.iterations).toBe(0)
@@ -568,7 +659,7 @@ it('uses decisive enclosures at a straddled tolerance and rejects inconclusive p
   const { exact } = dyadicIntervals
   const tolerance = 0.125
   const straddles = { lo: exact(0.12).lo, hi: exact(0.13).hi }
-  const d = { columns: [[exact(1)]], shifted: [[exact(0.75)]], floor: 0.25,
+  const d = { errors: [exact(1)], columns: [[exact(1)]], shifted: [[exact(0.75)]], floor: 0.25,
     active: false, rms: straddles, projected: exact(0.5) }
   const certify = (diagnostics: typeof d) =>
     exactFit.certifyImpedanceFit(diagnostics, 'enclosure', '[]', diagnostics.columns.map(() => 1), tolerance, true, 0.13)
@@ -578,4 +669,37 @@ it('uses decisive enclosures at a straddled tolerance and rejects inconclusive p
   const widePivot = { lo: exact(1).lo, hi: exact(4).hi }
   expect(() => certify({ ...d, columns: [[exact(1)], [exact(1)]],
     shifted: [[exact(2), exact(1)], [exact(1), widePivot]] })).toThrow(IntervalRangeError)
+})
+
+it('releases bound parameters whose descent direction points into the box during refinement', () => {
+  const target = { ...circuitFixture, volumeM3: 0.08, leakageQuality: 7 }
+  const samples = enclosureSamples(target, [15, 25, 35, 45, 60, 90, 150])
+  const start = { ...circuitFixture, volumeM3: 0.02, leakageQuality: 15 }
+  const bounds = [
+    { parameter: 'volumeM3' as const, min: 0.02, max: 0.5 },
+    { parameter: 'leakageQuality' as const, min: 1, max: 50 },
+  ]
+  const raw = api.fitEnclosureImpedance(start, samples, bounds, { maxIterations: 1, maxRefinementSteps: 0 })
+  expect(raw.status).toBe('iteration-limit')
+  expect(raw.activeBounds).toContainEqual({ parameter: 'leakageQuality', bound: 'min' })
+  const refined = api.fitEnclosureImpedance(start, samples, bounds, { maxIterations: 1, maxRefinementSteps: 12 })
+  expect(refined.status).toBe('residual-target')
+  expect(refined.refinementSteps).toBeGreaterThan(0)
+  expect(refined.activeBounds).toEqual([])
+  expect(refined.input.volumeM3).toBeCloseTo(0.08, 8)
+  expect(refined.input.leakageQuality).toBeCloseTo(7, 8)
+  expect(api.verifyEnclosureImpedanceFitCertificate(start, samples, bounds, refined.certificate!, { maxIterations: 1, maxRefinementSteps: 12 })).toBe(true)
+
+  // Also test releasing an upper bound whose gradient points downward into the box.
+  const upperStart = { ...circuitFixture, volumeM3: 0.12, leakageQuality: 7 }
+  const upperTarget = enclosureSamples({ ...circuitFixture, volumeM3: 0.09, leakageQuality: 7 }, [20, 30, 45, 70, 120])
+  const upperBounds = [{ parameter: 'volumeM3' as const, min: 0.02, max: 0.12 }]
+  const upperRaw = api.fitEnclosureImpedance(upperStart, upperTarget, upperBounds,
+    { normalizedStepTolerance: 0.99, maxRefinementSteps: 0 })
+  expect(upperRaw.status).toBe('stalled')
+  expect(upperRaw.activeBounds).toEqual([{ parameter: 'volumeM3', bound: 'max' }])
+  const upperRefined = api.fitEnclosureImpedance(upperStart, upperTarget, upperBounds,
+    { normalizedStepTolerance: 0.99, maxRefinementSteps: 12 })
+  expect(upperRefined.status).toBe('residual-target')
+  expect(upperRefined.input.volumeM3).toBeCloseTo(0.09, 8)
 })

@@ -254,6 +254,41 @@ theorem lumped_port_admittance_nonneg {resistance reactance : ℝ} (hr : 0 ≤ r
     0 ≤ (1 / (⟨resistance, reactance⟩ : ℂ)).re := by
   simpa using real_div_nonnegative (z := ⟨resistance, reactance⟩) hr (zero_le_one (α := ℝ))
 
+/-- The semi-inductance `K√(jω) = K√(ω/2)(1 + j)` has the admittance used by the
+    coil model, and squares to `K² jω`. -/
+theorem semi_inductance {k omega : ℝ} (hk : 0 < k) (hw : 0 < omega) :
+    let z : ℂ := ⟨k * Real.sqrt (omega / 2), k * Real.sqrt (omega / 2)⟩
+    z ^ 2 = ⟨0, k ^ 2 * omega⟩ ∧
+      z * ⟨1 / (k * Real.sqrt (2 * omega)), -(1 / (k * Real.sqrt (2 * omega)))⟩ = 1 := by
+  intro z
+  have root : Real.sqrt (2 * omega) = 2 * Real.sqrt (omega / 2) := by
+    rw [show 2 * omega = 2 ^ 2 * (omega / 2) by ring, Real.sqrt_mul (by norm_num),
+      Real.sqrt_sq (by norm_num)]
+  have square := Real.sq_sqrt (show 0 ≤ omega / 2 by positivity)
+  have positive : 0 < Real.sqrt (omega / 2) := Real.sqrt_pos.mpr (by positivity)
+  constructor
+  · apply Complex.ext
+    · simp only [z, pow_two, Complex.mul_re]; ring
+    · simp only [z, pow_two, Complex.mul_im]; nlinarith [square]
+  · rw [root]
+    apply Complex.ext
+    · simp only [z, Complex.mul_re, Complex.one_re]; field_simp; ring
+    · simp only [z, Complex.mul_im, Complex.one_im]; ring
+
+/-- A coil with a parallel branch of admittance `G - jB` keeps at least its
+    copper resistance, so the circuit's passivity results still apply. -/
+theorem coil_branch_passive {re reactance conductance susceptance : ℝ} (hg : 0 ≤ conductance) :
+    let branch : ℂ := ⟨conductance / (conductance ^ 2 + susceptance ^ 2),
+      susceptance / (conductance ^ 2 + susceptance ^ 2)⟩
+    branch = 1 / ⟨conductance, -susceptance⟩ ∧ re ≤ (⟨re, reactance⟩ + branch : ℂ).re := by
+  intro branch
+  constructor
+  · apply Complex.ext
+    · simp only [branch, one_div, Complex.inv_re, Complex.normSq_apply]; ring
+    · simp only [branch, one_div, Complex.inv_im, Complex.normSq_apply]; ring
+  · simp only [branch, Complex.add_re]
+    exact le_add_of_nonneg_right (by positivity)
+
 theorem terminal_impedance_formula {electrical mechanical admittance : ℂ}
     {count area coupling : ℝ} {voltage current velocity pressure : ℂ}
     (h : Equations electrical mechanical admittance count area coupling

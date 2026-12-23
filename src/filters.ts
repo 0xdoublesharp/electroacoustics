@@ -1,7 +1,7 @@
 import { centeredBiquad, isUnity, validateBiquad } from './biquadArithmetic.js'
 import { mul, type Complex } from './complex.js'
-import { dyadicIntervals, verifiedRepresentative } from './dyadicInterval.js'
-import { enclosedOr } from './interval.js'
+import { dyadicIntervals, dyadicPi20, verifiedRepresentative, type DyadicInterval } from './dyadicInterval.js'
+import { binary64Intervals, enclosedOr, IntervalRangeError, type Interval, type IntervalMath } from './interval.js'
 
 export type FilterTransfer = Complex
 
@@ -97,9 +97,22 @@ export function biquadTransfer(frequencyHz: number, sampleRateHz: number, coeffi
   return biquadEvaluator(frequencyHz, sampleRateHz)(coefficients)
 }
 
+/** Validate and design every stage in a digital filter list. */
+export function designDigitalStages(
+  stages: readonly (ParametricEq | BiquadCoefficients)[], sampleRateHz: number,
+): BiquadCoefficients[] {
+  if (!Array.isArray(stages)) throw new RangeError('Digital filter stages must be an array')
+  return Array.from(stages, (stage) => {
+    if (!stage || typeof stage !== 'object') throw new RangeError('Invalid digital filter stage')
+    if (stage.kind !== 'biquad') return designBiquad(stage, sampleRateHz)
+    validateBiquad(stage)
+    return stage
+  })
+}
+
 // The expensive half-angle enclosure is common to every stage at a frequency.
-function biquadAngle(frequencyHz: number, sampleRateHz: number) {
-  const { exact, firstQuadrant, pi, quotient, square, times, zero } = dyadicIntervals
+function biquadAngle<T>(frequencyHz: number, sampleRateHz: number, math: IntervalMath<T>, pi = math.pi) {
+  const { exact, firstQuadrant, quotient, square, times, zero } = math
   const two = exact(2)
   if (frequencyHz === 0) return { versine: zero, sine: zero }
   if (2 * frequencyHz === sampleRateHz) return { versine: two, sine: zero }
@@ -107,21 +120,88 @@ function biquadAngle(frequencyHz: number, sampleRateHz: number) {
   return { versine: times(two, square(sinHalf)), sine: times(two, times(sinHalf, cosHalf)) }
 }
 
+/** Enclose a + b + c. The two-sum roundoff terms keep the bound tight when the sum cancels. */
+function sumOfThree(a: number, b: number, c: number): Interval {
+  const { exact, plus } = binary64Intervals
+  const partial = a + b
+  const shifted = partial - a
+  const total = partial + c
+  const totalShifted = total - partial
+  return plus(exact(total), plus(exact((a - (partial - shifted)) + (b - shifted)),
+    exact((partial - (total - totalShifted)) + (c - totalShifted))))
+}
+
+/** Midpoints of a binary64 enclosure accurate to 16 times the biquadTransfer
+ * bound. The error must also be small against the larger component, which leaves
+ * nulls and other tiny responses to the dyadic evaluation.
+ */
+function closeRepresentative(re: Interval, im: Interval): Complex {
+  const size = Math.max(re.lo, -re.hi, im.lo, -im.hi)
+  const middle = ({ lo, hi }: Interval) => {
+    const candidate = lo + (hi - lo) / 2
+    const error = binary64Intervals.minus({ lo: candidate, hi: candidate }, { lo, hi })
+    if (!(Math.max(-error.lo, error.hi) <= 2 ** -44 * Math.min(size, Math.max(1, lo, -hi)))) throw new IntervalRangeError()
+    return candidate
+  }
+  return { re: middle(re), im: middle(im) }
+}
+
+type BiquadAngle<T> = ReturnType<typeof biquadAngle<T>>
+
+/** Binary64 enclosure of the transfer. Close to z = 1 the real parts are far
+ * smaller than the coefficients, so sum the coefficients before rounding.
+ */
+function quickBiquad({ b0, b1, b2, a1, a2 }: Readonly<BiquadCoefficients>, { versine, sine }: BiquadAngle<Interval>): Complex {
+  const { exact, minus, one, plus, quotient, square, times } = binary64Intervals
+  const numReal = minus(sumOfThree(b1, b0, b2), times(plus(exact(b0), exact(b2)), versine))
+  const denReal = minus(sumOfThree(a1, 1, a2), times(plus(one, exact(a2)), versine))
+  const numImag = times(minus(exact(b0), exact(b2)), sine)
+  const denImag = times(minus(one, exact(a2)), sine)
+  const norm = plus(square(denReal), square(denImag))
+  return closeRepresentative(
+    quotient(plus(times(numReal, denReal), times(numImag, denImag)), norm),
+    quotient(minus(times(numImag, denReal), times(numReal, denImag)), norm),
+  )
+}
+
+/** Dyadic enclosure of the transfer, reusing the angle for every stage. */
+function dyadicBiquad(frequencyHz: number, sampleRateHz: number) {
+  let angle: BiquadAngle<DyadicInterval>
+  return (coefficients: Readonly<BiquadCoefficients>) => enclosedOr(() => {
+    angle ??= biquadAngle(frequencyHz, sampleRateHz, dyadicIntervals, dyadicPi20)
+    const { minus, plus, quotient, square, times } = dyadicIntervals
+    const { numReal, numImag, denReal, denImag } =
+      centeredBiquad(coefficients, angle.versine, angle.sine, dyadicIntervals)
+    const norm = plus(square(denReal), square(denImag))
+    const re = quotient(plus(times(numReal, denReal), times(numImag, denImag)), norm)
+    const im = quotient(minus(times(numImag, denReal), times(numReal, denImag)), norm)
+    return { re: verifiedRepresentative(re), im: verifiedRepresentative(im) }
+  }, null)
+}
+
 function biquadEvaluator(frequencyHz: number, sampleRateHz: number) {
-  let angle: ReturnType<typeof biquadAngle>
+  // The endpoint responses are exact, so leave them to the dyadic formulas.
+  const interior = frequencyHz > 0 && 2 * frequencyHz < sampleRateHz
+  let quickAngle: BiquadAngle<Interval>
+  const direct = dyadicBiquad(frequencyHz, sampleRateHz)
+  const fromNyquist = dyadicBiquad(sampleRateHz / 2 - frequencyHz, sampleRateHz)
+  // The centered formulas lose accuracy near z = −1. There, H(z) is the
+  // conjugate of the response with b1 and a1 negated at the distance from
+  // Nyquist, which is exact in binary64 from a quarter of the sample rate up
+  // unless halving a sample rate at the bottom of the binary64 range rounds.
+  const mirrored = ({ kind, b0, b1, b2, a1, a2 }: Readonly<BiquadCoefficients>) => {
+    const exact = 4 * frequencyHz >= sampleRateHz && 2 * (sampleRateHz / 2) === sampleRateHz
+    const result = exact ? fromNyquist({ kind, b0, b1: -b1, b2, a1: -a1, a2 }) : null
+    return result && { re: result.re, im: -result.im }
+  }
   return (coefficients: Readonly<BiquadCoefficients>): Complex => {
     validateBiquad(coefficients)
     if (isUnity(coefficients)) return { re: 1, im: 0 }
-    const result = enclosedOr(() => {
-      angle ??= biquadAngle(frequencyHz, sampleRateHz)
-      const { minus, plus, quotient, square, times } = dyadicIntervals
-      const { numReal, numImag, denReal, denImag } =
-        centeredBiquad(coefficients, angle.versine, angle.sine, dyadicIntervals)
-      const norm = plus(square(denReal), square(denImag))
-      const re = quotient(plus(times(numReal, denReal), times(numImag, denImag)), norm)
-      const im = quotient(minus(times(numImag, denReal), times(numReal, denImag)), norm)
-      return { re: verifiedRepresentative(re), im: verifiedRepresentative(im) }
-    }, null)
+    const quick = interior ? enclosedOr(() => {
+      quickAngle ??= biquadAngle(frequencyHz, sampleRateHz, binary64Intervals)
+      return quickBiquad(coefficients, quickAngle)
+    }, null) : null
+    const result = quick ?? direct(coefficients) ?? mirrored(coefficients)
     if (result === null) throw new RangeError('Biquad response exceeds the supported numeric range')
     return result
   }
@@ -245,8 +325,11 @@ export function composeFilters(
     const { sampleRateHz, stages } = chain.digital
     validateFrequency(sampleRateHz, 'Sample rate')
     if (2 * frequency > sampleRateHz) throw new RangeError('Digital filter frequency exceeds Nyquist')
+    if (!Array.isArray(stages)) throw new RangeError('Digital filter stages must be an array')
     const evaluate = biquadEvaluator(frequency, sampleRateHz)
-    for (const stage of stages) {
+    for (let i = 0; i < stages.length; i += 1) {
+      const stage = stages[i]
+      if (!stage || typeof stage !== 'object') throw new RangeError('Invalid digital filter stage')
       const coefficients = stage.kind === 'biquad' ? stage : designBiquad(stage, sampleRateHz)
       transfer = mul(transfer, evaluate(coefficients))
     }

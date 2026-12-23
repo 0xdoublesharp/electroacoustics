@@ -3,6 +3,36 @@
 All notable changes to `@0xdoublesharp/electroacoustics` are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- Drivers can include a lossy voice-coil branch with `l2Henries`, `r2Ohms`, and the semi-inductance `k2SemiHenries`. The circuit, band headroom, sensitivity analysis, impedance fits, and Lean replay support it. Driver fits estimate the elements that have bounds.
+- Impedance fits report `uncertainty`: standard errors, 95% ranges, and correlations of the fitted parameters.
+- `boundMinimumImpedance` certifies the lowest impedance magnitude over a band, with `verifyMinimumImpedanceCertificate` and Lean replay.
+- `ventedFlatAlignment` and `passiveRadiatorFlatAlignment` size maximally flat enclosures with leakage, absorption, port, and radiator losses.
+- `refineResponseSummary` and `groupDelayMsAt` evaluate cutoffs, extrema, and group delay between the sweep samples. `createFilteredCircuit` evaluates a filtered circuit at any frequency.
+- Lean proofs cover the outward rounding step, fast complex division, and fast EQ evaluation under stated error-free transformation assumptions, the shortcut for flat EQ stages, and skipping airspeed refinement when another limit dominates.
+
+### Fixed
+
+- Group delay stays accurate when a solved duct tuning lands within roundoff of a requested landmark or band edge. Phase roundoff between the two samples could previously add errors above 100 ms at that frequency and distort `maxGroupDelayMs`.
+- Impedance fits to noisy measurements no longer stop as `stalled` just short of the gradient tolerance, or as `iteration-limit` with a parameter on its bound. The solver finishes them with the exact-model Jacobian, holding parameters whose gradient keeps them on a bound and releasing any whose descent direction points into the box. The new `maxRefinementSteps` option (default 12) limits these steps, and `refinementSteps` reports them. They also follow a search that ends at an explicit `maxIterations` or `normalizedStepTolerance`. Set `maxRefinementSteps: 0` to keep that endpoint, as in earlier releases.
+- Fits with exponential duct sections can certify the default gradient tolerance. A coarse enclosure of `log 2` left many at `stalled`.
+- `boundDuctPathTuning` resolves short, steep exponential flares that previously returned `unresolved` at the default tolerance.
+- Bounds for exponential sections are tighter in the runtime and the Lean model. Certificates from earlier releases still replay in the runtime.
+- Circuit, sweep, band headroom, alignment, and fit functions snapshot their inputs consistently, including inherited fields such as class getters, and evaluate legacy certificate fallback serialization lazily.
+- `massControlledSplDb` validates its driver, medium, drive, wiring, and radiation parameters. Malformed duct section lists, digital filter stage lists, and oversized fit sample arrays throw `RangeError` consistently.
+- Narrow or high-Q EQ stages close to Nyquist evaluate around their center with a tighter dyadic π bracket, where they previously threw a range error.
+- `biquadTransfer` evaluates many coefficients and sample rates outside the range of the dyadic format. It previously threw a range error for some and rounded some tiny responses to zero.
+- `analyzeBandOutputLimit` fails fast with `numeric-range` on extreme negative filter gains instead of subdividing to frequency resolution.
+
+### Performance
+
+- Sweeps and output limits with digital EQ run several times faster. `sweepCircuit`, `analyzeOutputLimit`, and `analyzeFilteredVoltageLimit` design parametric EQ stages once per call, and `biquadTransfer` checks its error bound with binary64 enclosures while using dyadic arithmetic near nulls. Results can differ from earlier releases by a few parts in 10^15 for typical EQ stages and stay within the documented bound.
+- Band headroom for distributed ducts stops refining port airspeed once another limit is known to dominate, and band and duct solvers reuse their dyadic span bounds during certificate self-verification.
+- Unfiltered sweeps, band headroom, duct bounds, lossless vented flat alignments, sensitivity analysis, and impedance fits that converge without refinement run faster. Fits that need refinement take longer than the search alone. Complex division resolves ordinary quotients in error-bounded double-double arithmetic and uses exact integers near rounding boundaries. Enclosures hoist frequency-independent constants, impedance certification exploits Gram-matrix symmetry and limits exponential-duct replay fallback to exponential ducts, and impedance fits keep the Jacobian after a rejected step.
+
 ## [0.2.1] - 2026-12-11
 
 ### Fixed

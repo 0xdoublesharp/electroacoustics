@@ -365,6 +365,19 @@ it('replays a band certificate for conical and exponential sections with both mo
   expect(api.verifyBandOutputCertificate(input, options, result.certificate!)).toBe(true)
 })
 
+it('ignores a dominated airspeed limit in a distributed duct without changing the bounds', () => {
+  const duct = { ...vented, port: { quality: 8, ductPath: {
+    count: 1, inletCorrectionMeters: 0.02, outletCorrectionMeters: 0.02,
+    sections: [{ lengthMeters: 0.2, inletAreaSquareMeters: 0.015, outletAreaSquareMeters: 0.009, profile: 'conical' as const }],
+  } } }
+  const options = { minHz: 20, maxHz: 80, xmaxMeters: 0.01, maxAmplifierVoltageRms: 60 }
+  const { certificate: _, ...without } = api.analyzeBandOutputLimit(duct, options)
+  const { certificate, ...dominated } = api.analyzeBandOutputLimit(duct, { ...options, maxPortMach: 1e3 })
+  expect(without.status).toBe('resolved')
+  expect(dominated).toEqual(without)
+  expect(api.verifyBandOutputCertificate(duct, { ...options, maxPortMach: 1e3 }, certificate!)).toBe(true)
+})
+
 it('encloses a lossless uniform duct including its first impedance pole', () => {
   const duct = { ...vented, port: { quality: Infinity, ductPath: {
     count: 1, inletCorrectionMeters: 0, outletCorrectionMeters: 0,
@@ -448,8 +461,14 @@ it('identifies unsupported ranges and inactive limits', () => {
       stages: [{ kind: 'biquad', b0: 0, b1: 0, b2: 0, a1: 0, a2: 0 }] } },
   }).status).toBe('unbounded')
   expect(api.analyzeBandOutputLimit(sealed, {
+    ...band, maxAmplifierVoltageRms: 10, filter: { gainDb: 20 },
+  })).toMatchObject({ status: 'resolved', safeInputVoltageRms: expect.closeTo(1, 2) })
+  expect(api.analyzeBandOutputLimit(sealed, {
     ...band, maxAmplifierVoltageRms: 10, filter: { gainDb: 1e8 },
-  })).toMatchObject({ status: 'unresolved', reason: 'numeric-range' })
+  })).toMatchObject({ status: 'unresolved', reason: 'numeric-range', splits: 0 })
+  expect(api.analyzeBandOutputLimit(sealed, {
+    ...band, maxAmplifierVoltageRms: 10, filter: { gainDb: -1e200 },
+  })).toMatchObject({ status: 'unresolved', reason: 'numeric-range', splits: 0 })
   expect(api.analyzeBandOutputLimit(sealed, { ...band, maxAmplifierVoltageRms: Number.MIN_VALUE }))
     .toMatchObject({ status: 'unresolved', reason: 'numeric-range' })
   expect(api.analyzeBandOutputLimit(sealed, {

@@ -72,9 +72,9 @@ const summary = summarizeResponse(sweep.points, {
 console.log(summary.f3Hz, summary.f6Hz, summary.f10Hz, summary.minimumImpedance)
 ```
 
-`createCircuit(input)(40)` evaluates a single frequency. `sweepCircuit` uses adaptive sampling and returns complex pressure and impedance, SPL, cone excursion, port speed, current, and power. If the sweep runs out of points, increase `maxPoints` or narrow the range. The summary uses samples inside the selected band for ripple, group delay, minimum impedance, and the optional peak reference. It searches the full sweep for low-side cutoffs, so start the sweep below the expected rolloff.
+`createCircuit(input)(40)` evaluates a single frequency. `sweepCircuit` uses adaptive sampling and returns complex pressure and impedance, SPL, cone excursion, port speed, current, and power. If the sweep runs out of points, increase `maxPoints` or narrow the range. The summary uses samples inside the selected band for ripple, group delay, minimum impedance, and the optional peak reference. It searches the full sweep for low-side cutoffs, so start the sweep below the expected rolloff. To refine those values between samples, pass an evaluator such as `createCircuit(input)` or `createFilteredCircuit(input, filter)` to `refineResponseSummary` along with the sweep points. `boundMinimumImpedance` certifies the lowest impedance over a whole band.
 
-The sealed sizing calculation uses ideal acoustic compliance volume. Apply cabinet displacement and any fill model before passing the volume to the circuit. A lumped vent length is effective length, including end corrections. For a distributed vent, use `port.ductPath` with straight, conical, or exponential sections. The duct API calculates tuning, impedance, equivalent inertance length, and the maximum particle speed per unit inlet volume flow. Use `ductVolumeForTuning` for a fixed duct or `solveDuctLengthForTuning` with caller-supplied path and cavity volume functions to size a duct along a buildable interval.
+The sealed sizing calculation uses ideal acoustic compliance volume. Apply cabinet displacement and any fill model before passing the volume to the circuit. A lumped vent length is effective length, including end corrections. For a distributed vent, use `port.ductPath` with straight, conical, or exponential sections. `ventedFlatAlignment` and `passiveRadiatorFlatAlignment` choose the box volume and tuning for a maximally flat response with the losses you supply. The duct API calculates tuning, impedance, equivalent inertance length, and the maximum particle speed per unit inlet volume flow. Use `ductVolumeForTuning` for a fixed duct or `solveDuctLengthForTuning` with caller-supplied path and cavity volume functions to size a duct along a buildable interval.
 
 `boundDuctPathTuning` returns a bracket for the first positive tuning in hertz. It checks the bracket for poles and excludes earlier roots back to DC. `boundDuctPathPeakVelocityRatio` returns lower and upper bounds over the complete length of every section at one frequency. Their default relative widths are 0.001% for tuning and 0.1% for airspeed. Both return `unresolved` when the numerical range or subdivision budget prevents a bound.
 
@@ -184,11 +184,12 @@ const fit = fitDriverImpedance({
   medium, freeAir, perturbed: { condition, samples },
 })
 console.log(fit.status, fit.driver, fit.rmsRelativeError, fit.activeBounds)
+console.table(fit.uncertainty?.parameters)
 ```
 
 ![Free-air and added-mass impedance sweeps with synthetic measurement noise, initial and fitted model curves, and the fit residual at each measured frequency.](assets/example-impedance-fit.png)
 
-Replace the synthetic samples with readings from your measurement workflow. `impedanceResiduals` compares any impedance model with measured samples. `fitEnclosureImpedance` fits bounded parameters such as acoustic volume, port loss, or lumped effective length while holding the driver fixed. Choose either leakage or absorption for an impedance-only fit. They contribute through the same circuit branch and cannot be separated by impedance alone. Check residuals and parameter bounds before using a fit in a design. [KLIPPEL linear parameter measurement](https://klippel.de/products/rd-system/modules/lpm-linear-parameter-measurement.html)
+Replace the synthetic samples with readings from your measurement workflow. `impedanceResiduals` compares any impedance model with measured samples. `fitEnclosureImpedance` fits bounded parameters such as acoustic volume, port loss, or lumped effective length while holding the driver fixed. Choose either leakage or absorption for an impedance-only fit. They contribute through the same circuit branch and cannot be separated by impedance alone. Check residuals, parameter bounds, and the 95% ranges in `fit.uncertainty` before using a fit in a design. The ranges reflect random measurement error and exclude systematic error such as a wrong added mass. [KLIPPEL linear parameter measurement](https://klippel.de/products/rd-system/modules/lpm-linear-parameter-measurement.html)
 
 Fitting reports `status`, residual RMS, active bounds, local sensitivity rank, and the projected gradient. When available, a fit certificate encloses the exact endpoint diagnostics and checks the local sensitivity witness. `residual-target` meets the requested RMS and passes the sensitivity check. `stationary` indicates a small projected gradient at an interior point. The other statuses identify a bound-constrained fit, weak sensitivity, a stalled step, or an exhausted iteration budget. `converged` is true for `residual-target` and `stationary`.
 
@@ -196,16 +197,17 @@ Fitting reports `status`, residual RMS, active bounds, local sensitivity rank, a
 
 | Task | Functions | Types |
 | --- | --- | --- |
-| Solve a circuit and sweep a band | `createCircuit`, `sweepCircuit`, `referenceResonanceHz` | `ThieleSmallDriver`, `CircuitInput`, `CircuitPoint`, `SweepOptions` |
-| Size sealed or vented alignments | `sealedAlignment`, `sealedVolumeForQtc`, `ventTuningHz`, `ventLengthForTuning`, `ductVolumeForTuning`, `solveDuctLengthForTuning` | `SealedAlignmentDriver`, `DuctLengthTuningInput` |
+| Solve a circuit and sweep a band | `createCircuit`, `createFilteredCircuit`, `sweepCircuit`, `referenceResonanceHz` | `ThieleSmallDriver`, `CircuitInput`, `CircuitPoint`, `SweepOptions` |
+| Size sealed or vented alignments | `sealedAlignment`, `sealedVolumeForQtc`, `ventedFlatAlignment`, `ventTuningHz`, `ventLengthForTuning`, `ductVolumeForTuning`, `solveDuctLengthForTuning` | `SealedAlignmentDriver`, `AlignmentLosses`, `DuctLengthTuningInput` |
 | Evaluate a distributed duct | `ductPathImpedance`, `ductPathTuning`, `ductPathTuningResidual`, `ductPathEquivalentLength`, `ductPathPeakVelocityRatio` | `DuctPath`, `DuctSection` |
 | Certify duct tuning and airspeed | `boundDuctPathTuning`, `verifyDuctTuningCertificate`, `boundDuctPathPeakVelocityRatio`, `verifyDuctPeakVelocityCertificate` | `DuctBound`, `DuctBoundOptions`, `DuctTuningCertificate`, `DuctPeakVelocityCertificate` |
-| Tune a passive radiator | `passiveRadiatorResonanceHz`, `passiveRadiatorTuningHz`, `passiveRadiatorMassForTuning` | `PassiveRadiator` |
-| Summarize a response | `summarizeResponse`, `responseGroupDelayMs`, `massControlledSplDb` | `ResponsePoint`, `ResponseReference`, `ResponseSummaryOptions` |
+| Tune a passive radiator | `passiveRadiatorResonanceHz`, `passiveRadiatorTuningHz`, `passiveRadiatorMassForTuning`, `passiveRadiatorFlatAlignment` | `PassiveRadiator` |
+| Summarize a response | `summarizeResponse`, `refineResponseSummary`, `responseGroupDelayMs`, `groupDelayMsAt`, `massControlledSplDb` | `ResponsePoint`, `ResponseEvaluator`, `ResponseReference`, `ResponseSummaryOptions` |
 | Build a filter | `composeFilters`, `lr24Transfer`, `lr24AttenuationDb`, `bw24Transfer`, `bw24AttenuationDb`, `designBiquad`, `biquadTransfer` | `FilterTransfer`, `Lr24Kind`, `HighPassFilterType`, `BiquadCoefficients`, `ParametricEq`, `DigitalFilterChain`, `FilterChain` |
 | Check sampled drive and output | `operatingSourceFromCircuit`, `analyzeOperatingDrive`, `analyzeFilteredVoltageLimit`, `analyzeOutputLimit` | `OperatingPoint`, `OperatingSource`, `OperatingMaximum`, `OperatingScenario`, `VoltageLimitOptions`, `VoltageLimitingFactor`, `FilteredVoltageLimit`, `OutputLimitOptions`, `OutputLimitingFactor` |
 | Certify continuous-band headroom | `analyzeBandOutputLimit`, `verifyBandOutputCertificate` | `BandOutputLimitOptions`, `BandOutputLimit`, `BandOutputCertificate` |
-| Compare impedance and fit parameters | `createDriverImpedance`, `impedanceResiduals`, `fitDriverImpedance`, `fitEnclosureImpedance`, `verifyDriverImpedanceFitCertificate`, `verifyEnclosureImpedanceFitCertificate` | `DriverMeasurementCondition`, `ImpedanceSample`, `ImpedanceFitOptions`, `ImpedanceFitStatus`, `DriverImpedanceFit`, `EnclosureFitParameter`, `ImpedanceFitCertificate` |
+| Certify minimum impedance | `boundMinimumImpedance`, `verifyMinimumImpedanceCertificate` | `MinimumImpedanceOptions`, `MinimumImpedanceBound` |
+| Compare impedance and fit parameters | `createDriverImpedance`, `impedanceResiduals`, `fitDriverImpedance`, `fitEnclosureImpedance`, `verifyDriverImpedanceFitCertificate`, `verifyEnclosureImpedanceFitCertificate` | `DriverMeasurementCondition`, `ImpedanceSample`, `ImpedanceFitOptions`, `ImpedanceFitStatus`, `ImpedanceFitUncertainty`, `DriverImpedanceFit`, `DriverFitParameter`, `EnclosureFitParameter`, `ImpedanceFitCertificate` |
 | Refine a grid and compare parameter scenarios | `sampleAdaptive`, `analyzeSensitivity` | `SamplingOptions`, `SensitivityParameter`, `SensitivityVariation`, `SensitivityOptions` |
 | Work with complex phasors | `c`, `add`, `sub`, `mul`, `div`, `reciprocal`, `magnitude` | `Complex` |
 
@@ -215,10 +217,11 @@ For integration with a cabinet design tool such as Subchecker, pass the resolved
 
 - Voltage, current, pressure, and volume-flow phasors use RMS values and `exp(jωt)`. Excursion and port speed are sinusoidal peak values.
 - Pressure uses half-space radiation at 1 m by default. It combines the active cone, port or passive radiator, and radiating leakage flows without propagation delay. Electrical input power and copper `I²R` loss are reported separately.
+- The driver model takes a constant coil inductance. For inductance that falls with frequency, add a parallel branch in series with it: `l2Henries`, `r2Ohms`, and a semi-inductance `k2SemiHenries` with impedance `K√(jω)`. The driver fit can estimate them when you give them bounds.
 - Multiple identical drivers can share a cavity with `quantity` and `seriesDrivers`. A loss quality of `Infinity` removes the corresponding loss branch.
 - Adaptive sweeps report numerical convergence and unresolved intervals. Sensitivity varies one supplied parameter at a time on a common grid. Group delay requires adjacent samples close enough to resolve phase rotation.
 - The circuit uses linear drivers, a lumped cavity, and rigid one-dimensional ducts. Output ceilings come from small-signal scaling. Port noise, thermal compression, and broadband power handling require measurements or separate models.
 
 ## Development
 
-Run `npm ci` and `npm run check` for typechecking, tests with 100% statement, branch, function, and line coverage, and an install test of the npm archive. With Elan installed, run `npm run verify:formal` to build and audit the Lean proofs and replay eight certificates generated from the installed npm archive in the Lean kernel. [Solver contracts](docs/CONTRACTS.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Lean proofs](verification/lean/README.md) · [Release policy](PUBLISHING.md) · [MIT license](LICENSE)
+Run `npm ci` and `npm run check` for typechecking, tests with 100% statement, branch, function, and line coverage, and an install test of the npm archive. With Elan installed, run `npm run verify:formal` to build and audit the Lean proofs and replay ten certificates generated from the installed npm archive in the Lean kernel. [Solver contracts](docs/CONTRACTS.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Lean proofs](verification/lean/README.md) · [Release policy](PUBLISHING.md) · [MIT license](LICENSE)

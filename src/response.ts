@@ -1,7 +1,7 @@
-import type { CircuitInput, CircuitPoint } from './circuit.js'
+import { validateCircuitCore, type CircuitInput, type CircuitPoint } from './circuit.js'
 import { magnitude } from './complex.js'
 import { driverMotor } from './driverMotor.js'
-import { nearFrequency } from './sampling.js'
+import { nearFrequency, sharedWidth } from './sampling.js'
 
 export type ResponsePoint = Pick<CircuitPoint, 'frequency' | 'pressurePa' | 'splDb' | 'impedanceOhms'>
 export type ResponseReference = { kind: 'band-peak' } | { kind: 'explicit'; splDb: number }
@@ -13,11 +13,11 @@ export interface ResponseSummaryOptions {
 
 /** Ideal inductance-free, mass-controlled reference for a conventional LF alignment. */
 export function massControlledSplDb(input: CircuitInput): number {
-  const { driver, medium } = input
+  const { driver, medium, voltageRms, quantity, series, distance, solidAngle } = validateCircuitCore(input)
   const { mms, blSquared } = driverMotor(driver, medium)
   const bl = Math.sqrt(blSquared)
-  const pressure = medium.densityKgM3 * input.voltageRms * bl * driver.sdM2 * (input.quantity ?? 1) /
-    ((input.seriesDrivers ?? 1) * driver.reOhms * mms * (input.radiationSolidAngle ?? 2 * Math.PI) * (input.distanceM ?? 1))
+  const pressure = medium.densityKgM3 * voltageRms * bl * driver.sdM2 * quantity /
+    (series * driver.reOhms * mms * solidAngle * distance)
   if (!Number.isFinite(pressure) || pressure <= 0)
     throw new RangeError('Invalid mass-controlled reference pressure')
   return 20 * (Math.log10(pressure) - Math.log10(20e-6))
@@ -32,37 +32,43 @@ export function responseGroupDelayMs(points: readonly Pick<ResponsePoint, 'frequ
     previousHz = frequency
     return magnitude(pressurePa) > 0 ? Math.atan2(pressurePa.im, pressurePa.re) : null
   })
-  const slope = (index: number) => {
+  type Slope = { width: number; value: number }
+  const slope = (index: number): { direct: Slope | null; shared: boolean } | null => {
     const left = phase[index]!
     const right = phase[index + 1]
     if (right == null || left === null) return null
     const delta = right - left
     const width = points[index + 1]!.frequency - points[index]!.frequency
     const angle = Math.atan2(Math.sin(delta), Math.cos(delta))
-    // Two exact boundaries can be a few ULPs apart. Phase roundoff divided
-    // by this gap can dominate both estimates. Share the outer slopes when
-    // there is no appreciable phase change, stopping at pressure nulls.
-    if (nearFrequency(points[index]!.frequency, points[index + 1]!.frequency) &&
-        Math.abs(angle) < Math.sqrt(Number.EPSILON)) return undefined
-    const value = -1000 * angle / (2 * Math.PI) / width
-    if (!Number.isFinite(value)) throw new RangeError('Group delay exceeds the supported numeric range')
-    return { width, value }
+    const direct = { width, value: -1000 * angle / (2 * Math.PI) / width }
+    // A solved resonance can land a few hundred ULPs from the requested tuning
+    // and a band edge within a few. Phase roundoff divided by such a gap can
+    // dominate the estimate. Share the outer slopes when there is no
+    // appreciable phase change, stopping at pressure nulls.
+    const { frequency } = points[index + 1]!
+    if (width > sharedWidth * frequency || Math.abs(angle) >= Math.sqrt(Number.EPSILON))
+      return { direct, shared: false }
+    return { direct: nearFrequency(points[index]!.frequency, frequency) ? null : direct, shared: true }
   }
+  const combine = (left: Slope | null | undefined, right: Slope | null | undefined): number | null => {
+    if ([left, right].some((side) => side && !Number.isFinite(side.value)))
+      throw new RangeError('Group delay exceeds the supported numeric range')
+    if (!left || !right) return left?.value ?? right?.value ?? null
+    // Rounded widths can add to Infinity even between finite endpoints.
+    const scale = Math.max(left.width, right.width)
+    const a = left.width / scale
+    const b = right.width / scale
+    return left.value * (b / (a + b)) + right.value * (a / (a + b))
+  }
+  const slopes = phase.map((_, index) => slope(index))
   const delays: (number | null)[] = []
-  let left: ReturnType<typeof slope> = null
-  for (let index = 0; index < phase.length; index++) {
-    const right = slope(index)
-    if (right === undefined) continue
-    let delay = left?.value ?? right?.value ?? null
-    if (left && right) {
-      // Rounded widths can add to Infinity even between finite endpoints.
-      const scale = Math.max(left.width, right.width)
-      const a = left.width / scale
-      const b = right.width / scale
-      delay = left.value * (b / (a + b)) + right.value * (a / (a + b))
-    }
-    while (delays.length <= index) delays.push(delay)
-    left = right
+  for (const [index, right] of slopes.entries()) {
+    if (right?.shared) continue
+    // Points from delays.length through index share their outer slopes. A group
+    // with no outer slope can still use its own resolvable intervals.
+    const outer = combine(slopes[delays.length - 1]?.direct, right?.direct)
+    for (let i = delays.length; i <= index; i++)
+      delays.push(outer ?? combine(slopes[i - 1]?.direct, slopes[i]?.direct))
   }
   return delays
 }

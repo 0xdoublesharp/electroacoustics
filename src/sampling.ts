@@ -201,6 +201,9 @@ export function logFrequencies(minHz: number, maxHz: number, count: number): num
   return frequencies
 }
 
+/** Relative spacing below which phase roundoff can dominate a finite difference. */
+export const sharedWidth = 1e-9
+
 export function nearFrequency(a: number, b: number): boolean {
   return Math.abs(a - b) <= 4 * Number.EPSILON * Math.max(a, b)
 }

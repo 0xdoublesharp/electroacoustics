@@ -430,9 +430,14 @@ structure Driver (α : Type) where
   re : α
   le : α
   sd : α
+  /-- Parallel elements in series with `le`: inductance, resistance, and the
+      semi-inductance factor `K` of `K√(jω)`. -/
+  l2 : Option α := none
+  r2 : Option α := none
+  k2 : Option α := none
 
 def Driver.map (f : α → β) (d : Driver α) : Driver β :=
-  ⟨f d.fs, f d.vas, f d.qes, f d.qms, f d.re, f d.le, f d.sd⟩
+  ⟨f d.fs, f d.vas, f d.qes, f d.qms, f d.re, f d.le, f d.sd, d.l2.map f, d.r2.map f, d.k2.map f⟩
 
 structure Medium where
   density : ℚ
@@ -473,11 +478,42 @@ def motor (driver : Driver (Expr p)) (rhoC2 : Expr p) : Motor p :=
   ⟨area, omega, 1 / cms, mass, omegaMass / driver.qms,
     (omegaMass * driver.re) / driver.qes⟩
 
-def driverImpedance (sd : ℚ) (medium : Medium) (condition : Condition)
-    (frequency : ℚ) : Phasor 6 :=
-  let d : Driver (Expr 6) :=
-    ⟨.parameter 0, .parameter 1, .parameter 2, .parameter 3, .parameter 4, .parameter 5,
-      .constant sd⟩
+/-- Coil impedance. The optional branch has admittance `G - jB`, where the
+    semi-inductance contributes `1 / (K√(2ω))` to both `G` and `B`. -/
+def coilImpedance (d : Driver (Expr p)) (omega : Expr p) : Phasor p :=
+  let series : Phasor p := ⟨d.re, omega * d.le⟩
+  match d.l2, d.r2, d.k2 with
+  | none, none, none => series
+  | l2, r2, k2 =>
+    let semi : Expr p := k2.elim 0 fun k => 1 / (k * (2 * omega).sqrt)
+    let conductance := r2.elim 0 (fun r => 1 / r) + semi
+    let susceptance := l2.elim 0 (fun l => 1 / (omega * l)) + semi
+    let norm := conductance.square + susceptance.square
+    series.add ⟨conductance / norm, susceptance / norm⟩
+
+/-- A coil element that is absent, held at a value, or fitted. -/
+inductive CoilElement (p : ℕ) where
+  | absent
+  | fixed (value : ℚ)
+  | fitted (i : Fin p)
+
+def CoilElement.expr : CoilElement p → Option (Expr p)
+  | .absent => none
+  | .fixed value => some (.constant value)
+  | .fitted i => some (.parameter i)
+
+/-- The six standard parameters come first. Fitted coil elements follow. -/
+structure CoilElements (p : ℕ) where
+  l2 : CoilElement p := .absent
+  r2 : CoilElement p := .absent
+  k2 : CoilElement p := .absent
+
+def driverImpedance (sd : ℚ) (medium : Medium) (coil : CoilElements (n + 6)) (condition : Condition)
+    (frequency : ℚ) : Phasor (n + 6) :=
+  let parameter (i : ℕ) (h : i < 6 := by decide) : Expr (n + 6) := .parameter ⟨i, by omega⟩
+  let d : Driver (Expr (n + 6)) :=
+    ⟨parameter 0, parameter 1, parameter 2, parameter 3, parameter 4, parameter 5,
+      .constant sd, coil.l2.expr, coil.r2.expr, coil.k2.expr⟩
   let m := motor d (bulkModulus medium)
   let mass := match condition with
     | .addedMass added => m.mass + .constant added
@@ -486,7 +522,7 @@ def driverImpedance (sd : ℚ) (medium : Medium) (condition : Condition)
     | .sealedBox volume => m.stiffness * (1 + d.vas / .constant volume)
     | _ => m.stiffness
   let w := tau * .constant frequency
-  (Phasor.mk d.re (w * d.le)).add
+  (coilImpedance d w).add
     ((Phasor.ofReal m.blSq).div ⟨m.resistance, w * mass - stiffness / w⟩)
 
 inductive EnclosureParameter where
@@ -551,7 +587,7 @@ def enclosureImpedance (input : EnclosureInput)
     | _ => (base.mul branch).add (Phasor.ofReal branchArea)
   let driverZ : Phasor p := ⟨m.resistance, w * m.mass - m.stiffness / w⟩
   let mechanical := (driverZ.mul admittance).add ((Phasor.ofReal coupling).mul branch)
-  let electrical : Phasor p := ⟨d.re, w * d.le⟩
+  let electrical := coilImpedance d w
   (Phasor.ofReal wiring).mul
     (electrical.add (((Phasor.ofReal m.blSq).mul admittance).div mechanical))
 
@@ -579,9 +615,10 @@ structure FitRequest (p : ℕ) where
   rows : List (Expr p)
 
 def driverRequest (sd : ℚ) (medium : Medium) (condition : Condition)
-    (free perturbed : List Sample) (ranges : Fin 6 → Range) (tolerance : ℚ) : FitRequest 6 :=
+    (free perturbed : List Sample) (ranges : Fin (n + 6) → Range) (tolerance : ℚ)
+    (coil : CoilElements (n + 6) := {}) : FitRequest (n + 6) :=
   let sweep (condition : Condition) := List.flatMap fun s : Sample =>
-    residualRows (driverImpedance sd medium condition s.frequency) s.impedance
+    residualRows (driverImpedance sd medium coil condition s.frequency) s.impedance
   ⟨.driver, ranges, tolerance, sweep .freeAir free ++ sweep condition perturbed⟩
 
 def enclosureRequest (input : EnclosureInput) (keys : Fin p → EnclosureParameter)

@@ -167,6 +167,27 @@ it('preserves exact DC and Nyquist biquad nulls', () => {
   expect(digital.magnitude(digital.biquadTransfer(0, 48_000, { ...base, b1: -1 }))).toBe(0)
 })
 
+it('bounds the binary64 biquad evaluation against exact arithmetic', () => {
+  // On z = j the transfer is a ratio of small integers in the coefficients.
+  const quarter = ([b0, b1, b2, a1, a2]: readonly [number, number, number, number, number]) => {
+    const n = { re: b0 - b2, im: -b1 }, d = { re: 1 - a2, im: -a1 }
+    const norm = d.re ** 2 + d.im ** 2
+    return { re: (n.re * d.re + n.im * d.im) / norm, im: (n.im * d.re - n.re * d.im) / norm }
+  }
+  for (const k of [[1, 0.5, 0.25, -0.5, 0.25], [1, 0, 1, 0.5, 0.5], [8, -3, 2, 1, 0.125]] as const) {
+    const [b0, b1, b2, a1, a2] = k
+    const actual = digital.biquadTransfer(12_000, 48_000, { kind: 'biquad', b0, b1, b2, a1, a2 })
+    const expected = quarter(k)
+    expect(Math.abs(actual.re - expected.re)).toBeLessThan(2 ** -45)
+    expect(Math.abs(actual.im - expected.im)).toBeLessThan(2 ** -45)
+  }
+  // Only the ratio of the frequencies matters, even below the dyadic range.
+  const stage = digital.designBiquad({ kind: 'peaking', frequencyHz: 1000, gainDb: 3, q: 1 }, 48_000)
+  const audible = digital.biquadTransfer(900, 48_000, stage)
+  const scaled = digital.biquadTransfer(900 * 2 ** -400, 48_000 * 2 ** -400, stage)
+  expect(scaled).toEqual(audible)
+})
+
 it('returns an accurate near-pole response or an explicit numeric-range error', () => {
   const rate = 48000
   const frequency = 2
@@ -180,7 +201,11 @@ it('returns an accurate near-pole response or an explicit numeric-range error', 
   expect(actual.re).toBeCloseTo(raw.b0 * real / square, 13)
   expect(actual.im).toBeCloseTo(-raw.b0 * imaginary / square, 13)
 
-  expect(() => digital.biquadTransfer(1e-100, 1e-99, raw)).toThrow(/numeric range/)
+  // The response vanishes at an interior frequency, where neither evaluation can
+  // resolve a phase, and overflows with coefficients near the binary64 limit.
+  const notch = { ...raw, b0: 1, b2: 1, a1: 0 }
+  expect(digital.magnitude(digital.biquadTransfer(12_000, rate, notch))).toBeLessThan(2 ** -45)
+  expect(() => digital.biquadTransfer(1, rate, { ...raw, b0: Number.MAX_VALUE, b2: Number.MAX_VALUE })).toThrow(/numeric range/)
 })
 
 it('evaluates narrow bass EQ at the center and shares the angle across stages', () => {
@@ -207,4 +232,39 @@ it('distinguishes stable near-boundary coefficients from exact unit poles before
   expect(() => composeFilters(2 * Number.MIN_VALUE, {
     digital: { sampleRateHz: 3 * Number.MIN_VALUE, stages: [] },
   })).toThrow(/Nyquist/)
+})
+
+it('evaluates narrow EQ close to Nyquist', () => {
+  const sampleRateHz = 48000
+  for (const [frequencyHz, q, gainDb] of [
+    [22000, 20, 9], [23500, 5, 9], [23760, 0.7, 9], [23760, 60, 9], [23760, 500, 12],
+  ] as const) {
+    const eq = digital.designBiquad({ kind: 'peaking', frequencyHz, q, gainDb }, sampleRateHz)
+    // The gain at the center frequency is real and exact up to coefficient rounding.
+    const { re, im } = digital.biquadTransfer(frequencyHz, sampleRateHz, eq)
+    expect(re / 10 ** (gainDb / 20)).toBeCloseTo(1, 8)
+    expect(im).toBeCloseTo(0, 6)
+    expect(digital.biquadTransfer(frequencyHz, sampleRateHz, Object.create(eq))).toEqual({ re, im })
+    for (let k = -20; k <= 20; k++) expect(() => digital.biquadTransfer(frequencyHz + 10 * k, sampleRateHz, eq)).not.toThrow()
+  }
+})
+
+it('rejects malformed digital filter stage lists with RangeError', () => {
+  const sparse = new Array(1)
+  for (const stages of [null, {}, [null], sparse]) {
+    const filter = { digital: { sampleRateHz: 48000, stages: stages as never } }
+    expect(() => composeFilters(100, filter)).toThrow(RangeError)
+    expect(() => digital.createFilteredCircuit(circuitFixture, filter)).toThrow(RangeError)
+    expect(() => digital.sweepCircuit(circuitFixture, { minHz: 20, maxHz: 100, filter })).toThrow(RangeError)
+    expect(() => digital.analyzeBandOutputLimit(circuitFixture, { minHz: 20, maxHz: 100, maxAmplifierVoltageRms: 10, filter }))
+      .toThrow(RangeError)
+  }
+})
+
+it('rejects a Nyquist distance that rounding would change', () => {
+  const tiny = Number.MIN_VALUE
+  const notch = { kind: 'biquad' as const, b0: 1, b1: -2 * Math.cos(0.8 * Math.PI), b2: 1, a1: 0, a2: 0 }
+  expect(() => digital.biquadTransfer(2 * tiny, 5 * tiny, notch)).toThrow('numeric range')
+  const eq = digital.designBiquad({ kind: 'peaking', frequencyHz: 24000, q: 50, gainDb: 20 }, 48001)
+  expect(() => digital.biquadTransfer(24000 * tiny, 48001 * tiny, eq)).toThrow('numeric range')
 })

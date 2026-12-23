@@ -15,6 +15,7 @@ public import Electroacoustics.Interval
 public import Electroacoustics.Numerics
 public import Electroacoustics.Operating
 public import Electroacoustics.Radiator
+public import Electroacoustics.Rounding
 public import Electroacoustics.Summaries
 public import Electroacoustics.Transcendentals
 import Electroacoustics.Audit

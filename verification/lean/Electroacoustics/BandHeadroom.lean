@@ -1,5 +1,6 @@
 module
 
+public import Electroacoustics.Interval
 public import Electroacoustics.Operating
 public import Mathlib.Analysis.SpecialFunctions.Log.Basic
 import Mathlib.Tactic.Positivity
@@ -100,6 +101,38 @@ theorem partial_upper_of_witness {Factor : Type} (band : Span) (usage : ℝ → 
     (upperGe : 1 / witness ≤ upper) :
     ∀ drive > upper, ¬ Feasible band usage drive :=
   fun _ above => infeasible_above_witness band usage inBand factor positive witnessLe upperGe above
+
+/-- The airspeed search may stop early. Once the upper bound of any enclosure of
+    one constraint is at or below the lower bound of the others, that enclosure
+    gives the same joint bounds as every tighter one. -/
+theorem dominated_enclosure {others loose tight : Interval.Box}
+    (dominated : loose.hi ≤ others.lo) (looseOrdered : loose.lo ≤ loose.hi)
+    (othersOrdered : others.lo ≤ others.hi) (tightOrdered : tight.lo ≤ tight.hi)
+    (upper : tight.hi ≤ loose.hi) :
+    others.joinMax loose = others ∧ others.joinMax tight = others.joinMax loose := by
+  have keep {b : Interval.Box} (ordered : b.lo ≤ b.hi) (below : b.hi ≤ others.lo) :
+      others.joinMax b = others := by
+    simp only [Interval.Box.joinMax]
+    rw [max_eq_left (ordered.trans below), max_eq_left (below.trans othersOrdered)]
+  have first := keep looseOrdered dominated
+  exact ⟨first, (keep tightOrdered (upper.trans dominated)).trans first.symm⟩
+
+/-- The band solver bounds the minimum impedance through a 1 A current limit,
+    whose utilization per volt is the reciprocal of the impedance magnitude. -/
+theorem minimum_impedance_of_current_limit (band : Span) (impedance : ℝ → ℝ)
+    (positive : ∀ f, band.Contains f → 0 < impedance f) {lower upper : ℝ}
+    (safe : ∀ f, band.Contains f → lower * (1 / impedance f) ≤ 1)
+    (witness : ∀ drive, upper < drive → ∃ f, band.Contains f ∧ 1 < drive * (1 / impedance f)) :
+    (∀ f, band.Contains f → lower ≤ impedance f) ∧
+      ∀ drive, upper < drive → ∃ f, band.Contains f ∧ impedance f < drive := by
+  constructor
+  · intro f inBand
+    have := safe f inBand
+    rwa [mul_one_div, div_le_one (positive f inBand)] at this
+  · intro drive above
+    obtain ⟨f, inBand, exceeds⟩ := witness drive above
+    rw [mul_one_div, one_lt_div (positive f inBand)] at exceeds
+    exact ⟨f, inBand, exceeds⟩
 
 theorem unresolved_partition (band : Span) (spans : List Span) (isAccepted : Span → Bool)
     (cover : ∀ f, band.Contains f → ∃ s ∈ spans, s.Contains f) :

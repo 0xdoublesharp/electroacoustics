@@ -22,9 +22,11 @@ const replays = [
   { name: 'band-eq', ...band, tamper: () => ({ spans: [] }) },
   { name: 'band-straight-duct', ...band, tamper: () => ({ spans: [] }) },
   { name: 'band-tapered-duct', ...band, tamper: () => ({ spans: [] }) },
+  { name: 'band-impedance', ...band, tamper: () => ({ spans: [] }) },
   { name: 'duct-tuning', ...duct, tamper: () => ({ earlierSpans: [] }) },
   { name: 'duct-peak-velocity', ...duct, tamper: () => ({ sectionSpans: [] }) },
   { name: 'fit-driver', ...fit, tamper: () => ({ sensitivityRank: 0 }) },
+  { name: 'fit-coil', ...fit, tamper: () => ({ sensitivityRank: 0 }) },
   { name: 'fit-enclosure', ...fit, tamper: ({ values }) => ({ values: [0, ...values.slice(1)] }) },
   { name: 'fit-poorly-identified', ...fit, tamper: ({ weakDirection }) => ({ weakDirection: weakDirection.map(() => 0) }) },
 ]

@@ -35,14 +35,23 @@ export function enclosedOr<T>(evaluate: () => T, fallback: T): T {
 
 const bits = new DataView(new ArrayBuffer(8))
 
+// Adding this multiple of a value and rounding to nearest gives the adjacent
+// binary64 number while the increment is normal (Rump, Zimmermann, Boldo, and
+// Melquiond, "Computing predecessor and successor in rounding to nearest").
+const adjacent = 2 ** -53 * (1 + 2 ** -52)
+
 function up(value: number): number {
-  if (!Number.isFinite(value)) throw new IntervalRangeError()
+  const size = Math.abs(value)
+  // The negated comparisons also send NaN and both infinities to the error.
+  if (!(size < 2 ** -960)) {
+    const next = value + size * adjacent
+    if (!(Math.abs(next) < Infinity)) throw new IntervalRangeError()
+    return next
+  }
   if (value === 0) return Number.MIN_VALUE
   bits.setFloat64(0, value)
   bits.setBigUint64(0, bits.getBigUint64(0) + (value < 0 ? -1n : 1n))
-  const next = bits.getFloat64(0)
-  if (!Number.isFinite(next)) throw new IntervalRangeError()
-  return next
+  return bits.getFloat64(0)
 }
 
 const down = (value: number) => -up(-value)
@@ -58,14 +67,20 @@ export const minus = (a: Interval, b: Interval): Interval =>
   ({ lo: down(a.lo - b.hi), hi: up(a.hi - b.lo) })
 
 export function times(a: Interval, b: Interval): Interval {
-  const products = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi]
-  return { lo: down(Math.min(...products)), hi: up(Math.max(...products)) }
+  const p = a.lo * b.lo
+  const q = a.lo * b.hi
+  const r = a.hi * b.lo
+  const s = a.hi * b.hi
+  return { lo: down(Math.min(p, q, r, s)), hi: up(Math.max(p, q, r, s)) }
 }
 
 export function quotient(a: Interval, b: Interval): Interval {
   if (b.lo <= 0 && b.hi >= 0) throw new IntervalRangeError()
-  const quotients = [a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi]
-  return { lo: down(Math.min(...quotients)), hi: up(Math.max(...quotients)) }
+  const p = a.lo / b.lo
+  const q = a.lo / b.hi
+  const r = a.hi / b.lo
+  const s = a.hi / b.hi
+  return { lo: down(Math.min(p, q, r, s)), hi: up(Math.max(p, q, r, s)) }
 }
 
 export function square(a: Interval): Interval {
@@ -85,6 +100,7 @@ export function root(a: Interval): Interval {
 }
 
 export function exp(a: Interval): Interval {
+  if (!(Math.max(-a.lo, a.hi) <= 1024)) throw new IntervalRangeError()
   let argument = a
   let squarings = 0
   while (Math.max(-argument.lo, argument.hi) > 1) {

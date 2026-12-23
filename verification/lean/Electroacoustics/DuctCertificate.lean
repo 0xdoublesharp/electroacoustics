@@ -95,8 +95,11 @@ private theorem continuousPosition (model : SectionModel ℝ) (profile : Profile
     (hk : Continuous k2) (hd : Continuous downstream) :
     Continuous (fun f => (position realArithmetic model profile (k2 f) density x
       (downstream f)).1) := by
-  simp only [position, Arithmetic.withValue_eq, realArithmetic]
-  fun_prop
+  by_cases he : profile = .exponential
+  · simp only [position, sectionCurvature, he, ite_true, Arithmetic.withValue_eq, realArithmetic]
+    fun_prop
+  · simp only [position, sectionCurvature, he, ite_false, Arithmetic.withValue_eq, realArithmetic]
+    fun_prop
 
 private theorem continuousTraverse (sections : List Section) (density : ℝ)
     (mouth : ℝ × ℝ) {k2 : ℝ → ℝ} (hk : Continuous k2) :
